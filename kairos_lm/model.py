@@ -83,15 +83,16 @@ def _run_vonly_gauge_gdn_eager(
 
 def _effective_rank_3d(omega: torch.Tensor) -> torch.Tensor:
     """Mean per-chain `(H, B4)` Shannon effective rank of 3D Lie generators in `[1, 3]`."""
-    # omega: (B, H, T, B4, 3) -> group over (B, T) per (H, B4) chain so rank-1 per-chain KO yields exact 1.0
-    w = omega.detach().float()
-    B, H, T, B4, _ = w.shape
-    w_ch = w.permute(1, 3, 0, 2, 4).reshape(H * B4, B * T, 3)
-    gram = torch.matmul(w_ch.transpose(1, 2), w_ch) / max(1, B * T)  # (C, 3, 3)
-    eig = torch.linalg.eigvalsh(gram).clamp(min=1e-12)
-    p = eig / eig.sum(dim=-1, keepdim=True).clamp(min=1e-12)
-    ent = -(p * torch.log(p.clamp(min=1e-12))).sum(dim=-1)
-    return torch.exp(ent).mean()
+    # omega: (B, H, T, B4, 3) -> disable autocast so matmul + eigvalsh always run in exact fp32
+    with torch.autocast(device_type=omega.device.type, enabled=False):
+        w = omega.detach().float()
+        B, H, T, B4, _ = w.shape
+        w_ch = w.permute(1, 3, 0, 2, 4).reshape(H * B4, B * T, 3)
+        gram = torch.matmul(w_ch.transpose(1, 2), w_ch).float() / max(1, B * T)  # (C, 3, 3)
+        eig = torch.linalg.eigvalsh(gram).clamp(min=1e-12)
+        p = eig / eig.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        ent = -(p * torch.log(p.clamp(min=1e-12))).sum(dim=-1)
+        return torch.exp(ent).mean()
 
 
 def _sdpa_block_local(
