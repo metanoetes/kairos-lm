@@ -437,7 +437,7 @@ def evaluate_d2_shadow_vault_and_mask2k(
     n_sm = len(sm_layer_ids)
     n_heads = model.cfg.n_heads
     first_sm = model.blocks[sm_layer_ids[0]].mixer
-    nv_idx = first_sm.n_vault if first_sm.mode == "kairos_dekker" else min(3, n_heads)
+    nv_idx = first_sm.n_vault if first_sm.mode in ("kairos_dekker", "kairos_v02") else min(3, n_heads)
 
     cond_names = ("intact_native", "intact_exact", "truncate_2k", "mask_all_heads", "mask_vault_only", "mask_nonvault_only")
     cond_losses: Dict[str, np.ndarray] = {c: np.zeros((n_docs, target_len), dtype=np.float64) for c in cond_names}

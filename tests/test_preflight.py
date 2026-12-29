@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from kairos_lm.clock_ops import (
     DeepFlooredRoleSplitClock,
+    apply_standard_rope_yarn,
     chunked_ema_prev_scan,
     dekker_60_4_qk_pack,
 )
@@ -273,3 +274,46 @@ def test_d1a_and_bpe_indentation_smoke() -> None:
     res = evaluate_d1a_calibrated(m, docs, suite, device="cpu", use_bf16=False)
     assert "T128" in res and "T192" in res
     assert "cal_neutral" in res["T192"] and "cal_nobind" in res["T192"]
+
+
+def test_yarn_anti_strawman_qk_mscale2() -> None:
+    """PREFLIGHT Rule 1.2: Peng et al. YaRN MUST scale BOTH q and k by mscale -> mscale^2 logit temp."""
+    torch.manual_seed(5)
+    q = torch.randn(1, 4, 64, 64)
+    k = torch.randn(1, 4, 64, 64)
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64.0))
+    q_raw, k_raw = apply_standard_rope_yarn(q, k, inv_freq, use_yarn=False, orig_max_len=16)
+    q_yn, k_yn = apply_standard_rope_yarn(q, k, inv_freq, use_yarn=True, orig_max_len=16)
+    expected_mscale = 0.1 * math.log(4.0) + 1.0
+    # At pos 0 angles are identically 0, so ratio of norms and dot products isolates exact mscale & mscale^2
+    assert float(q_yn[:, :, 0].norm() / q_raw[:, :, 0].norm()) == pytest.approx(expected_mscale, rel=1e-5)
+    assert float(k_yn[:, :, 0].norm() / k_raw[:, :, 0].norm()) == pytest.approx(expected_mscale, rel=1e-5)
+    dot_raw = (q_raw[:, :, 0] * k_raw[:, :, 0]).sum(dim=-1)
+    dot_yn = (q_yn[:, :, 0] * k_yn[:, :, 0]).sum(dim=-1)
+    assert torch.allclose(dot_yn, dot_raw * (expected_mscale ** 2), rtol=1e-5, atol=1e-5)
+
+
+def test_kairos_v02_pure_nope_vault_and_nonvault_floor() -> None:
+    """Verify Kairos v0.2 vault heads have zero rotation/zero decay while non-vault heads enforce floors."""
+    from kairos_lm.model import KairosSoftmaxLayer
+
+    layer = KairosSoftmaxLayer(d_model=192, n_heads=12, mode="kairos_v02", clock_mode="ema", d_gate=16).eval()
+    with torch.no_grad():
+        # Push SSMax -> 0 so vault Q/K should be strictly position-independent (identical tokens -> identical Q/K)
+        layer.ssmax_logit.fill_(-50.0)
+        # Adversarially crush non-vault clock params to verify floor invariant holds
+        layer.clock.eps_logit.fill_(-100.0)
+        layer.clock.spiral_eta.fill_(-100.0)
+        layer.clock.alpha.fill_(-100.0)
+
+    x_const = torch.randn(1, 1, 192).expand(1, 32, 192).contiguous()
+    with torch.no_grad():
+        q, k, _, diag = layer._prep_qkv(x_const, return_diagnostics=True)
+    # Vault heads 0..2: Q and K at t=0 and t=31 must be bit-identical (zero rotation, zero decay!)
+    assert float((q[:, :3, 0] - q[:, :3, 31]).abs().max().item()) < 1e-6
+    assert float((k[:, :3, 0] - k[:, :3, 31]).abs().max().item()) < 1e-6
+    # Non-vault heads 3..11: strict floors enforced
+    assert diag is not None
+    assert float(diag["g_nonvault_min"].item()) >= 0.15 - 1e-6
+    assert float(diag["lam_nonvault_min"].item()) >= 0.004 - 1e-6
+

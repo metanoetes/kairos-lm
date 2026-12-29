@@ -221,6 +221,7 @@ class DeepFlooredRoleSplitClock(nn.Module):
         ruler_eps_min: float = 0.50,
         disc_lam_min: float = 0.004,
         ruler_lam_min: float = 0.015,
+        n_vault_override: Optional[int] = None,
     ) -> None:
         super().__init__()
         if mode not in ("ema", "linear"):
@@ -231,7 +232,10 @@ class DeepFlooredRoleSplitClock(nn.Module):
         self.d_gate = d_gate
         self.max_gamma = max_gamma
 
-        self.n_vault = max(1, n_heads // 4) if n_heads > 1 else 0
+        if n_vault_override is not None:
+            self.n_vault = int(n_vault_override)
+        else:
+            self.n_vault = max(1, n_heads // 4) if n_heads > 1 else 0
         rem = n_heads - self.n_vault
         self.n_ruler = min(2, rem) if rem > 1 else rem
         self.n_disc = max(0, rem - self.n_ruler)
@@ -454,3 +458,45 @@ def dekker_60_4_qk_pack(
     q_full = torch.cat([q_rot.to(out_dtype), q_tail], dim=-1).contiguous()
     k_full = torch.cat([k_rot.to(out_dtype), k_tail], dim=-1).contiguous()
     return q_full, k_full, v_full.contiguous()
+
+
+def apply_standard_rope_yarn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    inv_freq_f32: torch.Tensor,
+    use_yarn: bool = False,
+    orig_max_len: int = 1024,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Apply standard RoPE (or exact Peng et al. Static YaRN scaling BOTH `q` and `k` by `mscale`).
+
+    `q, k`: `(B, H, T, d_rot)`. When `use_yarn=True` and `T > orig_max_len`, scales BOTH `q` and `k`
+    by `mscale = 0.1 * ln(T / orig_max_len) + 1.0` to yield exact `mscale^2` logit temperature.
+    """
+    T = q.shape[2]
+    d_rot = q.shape[-1]
+    P = d_rot // 2
+    out_dtype = q.dtype
+    eff_freq = inv_freq_f32[:P]
+    mscale = 1.0
+    if use_yarn and T > orig_max_len:
+        scale = float(T) / float(orig_max_len)
+        wavelengths = 2.0 * math.pi / eff_freq
+        rotations = float(orig_max_len) / wavelengths
+        ramp = ((rotations - 1.0) / (32.0 - 1.0)).clamp(0.0, 1.0)
+        eff_freq = (1.0 - ramp) * (eff_freq / scale) + ramp * eff_freq
+        mscale = 0.1 * math.log(scale) + 1.0
+
+    pos = torch.arange(T, device=q.device, dtype=torch.float32)
+    angles = pos.view(1, 1, T, 1) * eff_freq.view(1, 1, 1, P)
+    cos_p = torch.cos(angles)
+    sin_p = torch.sin(angles)
+
+    def _rot(x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        x0, x1 = xf[..., 0::2], xf[..., 1::2]
+        y0 = (x0 * cos_p - x1 * sin_p) * mscale
+        y1 = (x0 * sin_p + x1 * cos_p) * mscale
+        return torch.stack([y0, y1], dim=-1).flatten(-2).to(out_dtype)
+
+    return _rot(q), _rot(k)
+

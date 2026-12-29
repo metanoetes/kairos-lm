@@ -26,6 +26,7 @@ from .clock_ops import (
     RMSNorm,
     SwiGLU,
     _inv_softplus,
+    apply_standard_rope_yarn,
     dekker_60_4_qk_pack,
     run_unmodified_gdn,
 )
@@ -37,6 +38,10 @@ VALID_ARMS = (
     "hybrid3to1_gdn_nope_gated",
     "kairos_hybrid3to1",
     "kairos_hybrid3to1_so3",
+    "kairos_v02_softmax",
+    "softmax_rope_gated",
+    "kairos_v02_hybrid3to1",
+    "hybrid3to1_gdn_partialrope_gated",
 )
 
 _dynamo_disable = getattr(getattr(torch, "_dynamo", None), "disable", lambda fn: fn)
@@ -166,20 +171,21 @@ class KairosSoftmaxLayer(nn.Module):
         self,
         d_model: int = 768,
         n_heads: int = 12,
-        mode: str = "kairos_dekker",  # "kairos_dekker" | "nope_sota"
-        clock_mode: str = "ema",      # "ema" | "linear" (only used for kairos_dekker)
+        mode: str = "kairos_dekker",  # "kairos_dekker" | "kairos_v02" | "nope_sota" | "rope_sota" | "partial_rope_sota"
+        clock_mode: str = "ema",      # "ema" | "linear" (for kairos_dekker & kairos_v02)
         rope_base: float = 10000.0,
         d_gate: int = 32,
     ) -> None:
         super().__init__()
-        assert mode in ("kairos_dekker", "nope_sota")
+        assert mode in ("kairos_dekker", "kairos_v02", "nope_sota", "rope_sota", "partial_rope_sota")
         assert d_model % n_heads == 0 and (d_model // n_heads) % 16 == 0
         self.d_model = d_model
         self.n_heads = n_heads
         self.d_head = d_model // n_heads
         self.mode = mode
         self.clock_mode = clock_mode
-        self.n_vault = (max(1, n_heads // 4) if n_heads > 1 else 0) if mode == "kairos_dekker" else n_heads
+        self.n_vault = (max(1, n_heads // 4) if n_heads > 1 else 0) if mode in ("kairos_dekker", "kairos_v02") else n_heads
+        self.n_nonvault = n_heads - self.n_vault
 
         if mode == "kairos_dekker":
             self.d_c = self.d_head - 4
@@ -190,7 +196,40 @@ class KairosSoftmaxLayer(nn.Module):
             inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.d_c, 2, dtype=torch.float32) / self.d_head))
             self.register_buffer("inv_freq", inv_freq, persistent=False)
             self.ssmax_logit = nn.Parameter(_inv_softplus(torch.full((self.n_vault,), 0.05)))
-        else:
+        elif mode == "kairos_v02":
+            # Vault heads (0..n_vault-1): strictly Pure NoPE (full d_head content, 0 rot, 0 decay) + SSMax
+            # Non-vault heads (n_vault..H-1): Deep-Floored Kairos Event-Clock + 60+4 Dekker
+            self.d_c = self.d_head - 4
+            self.vault_qkv = nn.Linear(d_model, self.n_vault * 3 * self.d_head, bias=False)
+            self.nv_qkv = nn.Linear(d_model, self.n_nonvault * (2 * self.d_c + self.d_head), bias=False)
+            self.q_norm_v = HeadRMSNorm(self.d_head)
+            self.k_norm_v = HeadRMSNorm(self.d_head)
+            self.q_norm_nv = HeadRMSNorm(self.d_c)
+            self.k_norm_nv = HeadRMSNorm(self.d_c)
+            self.clock = DeepFlooredRoleSplitClock(
+                d_model, self.n_nonvault, mode=clock_mode, d_gate=d_gate, n_vault_override=0
+            )
+            inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.d_c, 2, dtype=torch.float32) / self.d_head))
+            self.register_buffer("inv_freq", inv_freq, persistent=False)
+            self.ssmax_logit = nn.Parameter(_inv_softplus(torch.full((self.n_vault,), 0.05)))
+        elif mode == "rope_sota":
+            self.d_c = self.d_head
+            self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+            self.q_norm = HeadRMSNorm(self.d_head)
+            self.k_norm = HeadRMSNorm(self.d_head)
+            inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.d_head, 2, dtype=torch.float32) / self.d_head))
+            self.register_buffer("inv_freq", inv_freq, persistent=False)
+        elif mode == "partial_rope_sota":
+            # Qwen3-Next style: 25% Partial RoPE (d_rot = d_head // 4 = 16) + 75% NoPE (48) + QK-Norm + SSMax
+            self.d_c = self.d_head
+            self.d_rot = max(2, (self.d_head // 4) // 2 * 2)
+            self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+            self.q_norm = HeadRMSNorm(self.d_head)
+            self.k_norm = HeadRMSNorm(self.d_head)
+            inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.d_rot, 2, dtype=torch.float32) / self.d_rot))
+            self.register_buffer("inv_freq", inv_freq, persistent=False)
+            self.ssmax_logit = nn.Parameter(_inv_softplus(torch.full((n_heads,), 0.05)))
+        else:  # nope_sota
             self.d_c = self.d_head
             self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
             self.q_norm = HeadRMSNorm(self.d_head)
@@ -253,6 +292,78 @@ class KairosSoftmaxLayer(nn.Module):
                 diag["ssmax_s_mean"] = F.softplus(self.ssmax_logit.float()).mean().detach()
             return q_full, k_full, v_full, diag
 
+        if self.mode == "kairos_v02":
+            # 1. Pure-NoPE Vault heads (0..n_vault-1): full Dh content, 0 rotation, 0 decay
+            vq, vk, vv = self.vault_qkv(x_norm).view(B, T, 3, self.n_vault, Dh).permute(2, 0, 3, 1, 4).unbind(dim=0)
+            vq = self.q_norm_v(vq)
+            vk = self.k_norm_v(vk)
+            ssmax = self._build_ssmax(T, x_norm.device)
+            if self.vault_mscale_enabled and T > self.orig_max_len:
+                pos = torch.arange(1, T + 1, device=x_norm.device, dtype=torch.float32)
+                extra = torch.where(
+                    pos > float(self.orig_max_len),
+                    torch.sqrt(torch.log(pos.clamp(min=2.0)) / math.log(float(self.orig_max_len))),
+                    torch.ones_like(pos),
+                ).view(1, 1, T, 1)
+                ssmax = ssmax * extra
+            vq = (vq.float() * ssmax).to(vv.dtype)
+            vk = vk.to(vv.dtype)
+
+            # 2. Deep-Floored Kairos Non-Vault heads (n_vault..H-1): 60+4 Dekker, strict eps>=0.15, lam>=0.004
+            nv_qkv = self.nv_qkv(x_norm).view(B, T, self.n_nonvault, 2 * self.d_c + Dh)
+            nv_qc = self.q_norm_nv(nv_qkv[..., : self.d_c].transpose(1, 2))
+            nv_kc = self.k_norm_nv(nv_qkv[..., self.d_c : 2 * self.d_c].transpose(1, 2))
+            nv_v = nv_qkv[..., 2 * self.d_c :].transpose(1, 2)
+            g_nv, clock_nv, lam_nv = self.clock(x_norm)
+            nv_q, nv_k, nv_v = dekker_60_4_qk_pack(
+                nv_qc, nv_kc, nv_v, clock_nv, lam_nv, self.inv_freq, vault_ssmax=None, n_vault=0, vault_mscale=False
+            )
+            q_full = torch.cat([vq, nv_q], dim=1).contiguous()
+            k_full = torch.cat([vk, nv_k], dim=1).contiguous()
+            v_full = torch.cat([vv, nv_v], dim=1).contiguous()
+            if diag is not None:
+                diag["g_nonvault_mean"] = g_nv.mean().detach()
+                diag["g_nonvault_min"] = g_nv.min().detach()
+                diag["eps_nonvault_min"] = self.clock.get_epsilons().min().detach()
+                diag["lam_nonvault_min"] = lam_nv.min().detach()
+                diag["ssmax_s_mean"] = F.softplus(self.ssmax_logit.float()).mean().detach()
+            return q_full, k_full, v_full, diag
+
+        if self.mode == "rope_sota":
+            q, k, v = self.qkv(x_norm).view(B, T, 3, H, Dh).permute(2, 0, 3, 1, 4).unbind(dim=0)
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+            q, k = apply_standard_rope_yarn(
+                q, k, self.inv_freq, use_yarn=self.vault_mscale_enabled, orig_max_len=self.orig_max_len
+            )
+            return q.contiguous(), k.contiguous(), v.contiguous(), diag
+
+        if self.mode == "partial_rope_sota":
+            q, k, v = self.qkv(x_norm).view(B, T, 3, H, Dh).permute(2, 0, 3, 1, 4).unbind(dim=0)
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+            dr = self.d_rot
+            q_rot, k_rot = apply_standard_rope_yarn(
+                q[..., :dr], k[..., :dr], self.inv_freq, use_yarn=self.vault_mscale_enabled, orig_max_len=self.orig_max_len
+            )
+            ssmax = self._build_ssmax(T, x_norm.device)
+            q_nope = q[..., dr:]
+            if self.vault_mscale_enabled and T > self.orig_max_len:
+                pos = torch.arange(1, T + 1, device=x_norm.device, dtype=torch.float32)
+                extra = torch.where(
+                    pos > float(self.orig_max_len),
+                    torch.sqrt(torch.log(pos.clamp(min=2.0)) / math.log(float(self.orig_max_len))),
+                    torch.ones_like(pos),
+                ).view(1, 1, T, 1)
+                ssmax = ssmax * extra
+            q_nope = (q_nope.float() * ssmax).to(q.dtype)
+            q_full = torch.cat([q_rot, q_nope], dim=-1).contiguous()
+            k_full = torch.cat([k_rot, k[..., dr:]], dim=-1).contiguous()
+            if diag is not None:
+                diag["ssmax_s_mean"] = F.softplus(self.ssmax_logit.float()).mean().detach()
+            return q_full, k_full, v.contiguous(), diag
+
+        # nope_sota
         q, k, v = self.qkv(x_norm).view(B, T, 3, H, Dh).permute(2, 0, 3, 1, 4).unbind(dim=0)
         q = self.q_norm(q)
         k = self.k_norm(k)
@@ -297,7 +408,7 @@ class KairosSoftmaxLayer(nn.Module):
         """Head-selective masking (`mask_all_heads`, `mask_vault_only`, `mask_nonvault_only`) or `intact_exact` D2a."""
         B, T, D = x_norm.shape
         q, k, v, _ = self._prep_qkv(x_norm, return_diagnostics=False)
-        nv = self.n_vault if self.mode == "kairos_dekker" else min(3, self.n_heads)
+        nv = self.n_vault if self.mode in ("kairos_dekker", "kairos_v02") else min(3, self.n_heads)
         stats: Optional[Dict[str, torch.Tensor]] = None
 
         if audit_mode == "intact_exact":
@@ -455,7 +566,15 @@ class KairosBlock(nn.Module):
     ) -> None:
         super().__init__()
         self.layer_type = layer_type
-        self.is_softmax = layer_type in ("kairos_ema", "kairos_linear", "nope_sota")
+        self.is_softmax = layer_type in (
+            "kairos_ema",
+            "kairos_linear",
+            "kairos_v02_ema",
+            "kairos_v02_linear",
+            "nope_sota",
+            "rope_sota",
+            "partial_rope_sota",
+        )
         self.norm1 = RMSNorm(d_model)
         if layer_type == "gdn":
             self.mixer: nn.Module = KairosGDNLayer(d_model=d_model, n_heads=n_heads, use_so3_vonly=False)
@@ -469,9 +588,17 @@ class KairosBlock(nn.Module):
             self.mixer = KairosSoftmaxLayer(
                 d_model=d_model, n_heads=n_heads, mode="kairos_dekker", clock_mode="linear", rope_base=rope_base, d_gate=d_gate
             )
-        elif layer_type == "nope_sota":
+        elif layer_type == "kairos_v02_ema":
             self.mixer = KairosSoftmaxLayer(
-                d_model=d_model, n_heads=n_heads, mode="nope_sota", rope_base=rope_base, d_gate=d_gate
+                d_model=d_model, n_heads=n_heads, mode="kairos_v02", clock_mode="ema", rope_base=rope_base, d_gate=d_gate
+            )
+        elif layer_type == "kairos_v02_linear":
+            self.mixer = KairosSoftmaxLayer(
+                d_model=d_model, n_heads=n_heads, mode="kairos_v02", clock_mode="linear", rope_base=rope_base, d_gate=d_gate
+            )
+        elif layer_type in ("nope_sota", "rope_sota", "partial_rope_sota"):
+            self.mixer = KairosSoftmaxLayer(
+                d_model=d_model, n_heads=n_heads, mode=layer_type, rope_base=rope_base, d_gate=d_gate
             )
         else:
             raise ValueError(f"Unknown layer_type={layer_type!r}")
@@ -505,13 +632,21 @@ class KairosConfig:
 def _layer_schedule(arm: str, n_layers: int) -> List[str]:
     if arm == "kairos_softmax_deepfloor":
         return [("kairos_ema" if i < 2 else "kairos_linear") for i in range(n_layers)]
+    if arm == "kairos_v02_softmax":
+        return [("kairos_v02_ema" if i < 2 else "kairos_v02_linear") for i in range(n_layers)]
+    if arm == "softmax_rope_gated":
+        return ["rope_sota"] * n_layers
     softmax_set = {i for i in range(n_layers) if (i + 1) % 4 == 0}
     if not softmax_set:
         softmax_set = {n_layers - 1}
     if arm == "hybrid3to1_gdn_nope_gated":
         return [("nope_sota" if i in softmax_set else "gdn") for i in range(n_layers)]
+    if arm == "hybrid3to1_gdn_partialrope_gated":
+        return [("partial_rope_sota" if i in softmax_set else "gdn") for i in range(n_layers)]
     if arm == "kairos_hybrid3to1":
         return [("kairos_ema" if i in softmax_set else "gdn") for i in range(n_layers)]
+    if arm == "kairos_v02_hybrid3to1":
+        return [("kairos_v02_ema" if i in softmax_set else "gdn") for i in range(n_layers)]
     if arm == "kairos_hybrid3to1_so3":
         return [("kairos_ema" if i in softmax_set else "gdn_so3") for i in range(n_layers)]
     raise ValueError(f"Unknown arm={arm!r}; valid: {VALID_ARMS}")
