@@ -1,0 +1,503 @@
+"""Phase 0 Modal H100 Runner for `kairos-lm` (`PREREG_P0.md`).
+
+Strictly isolated from sibling paper repos:
+- Mounts `state-gated-rope-fineweb-cache` (`/cache`, READ-ONLY) for 100% apples-to-apples shards.
+- Persists checkpoints & JSONs strictly to `kairos-lm-vol` (`/vol/kairos_p0_124m/`).
+
+Usage:
+  # 1. Fast H100 pre-flight parity + 4-arm 124M throughput check (~$0.10, ~60s):
+  MODAL_CONFIG_PATH=/Users/peterwei/wokshop/state-gated-rope/.modal.toml \\
+    /Users/peterwei/wokshop/state-gated-rope/.venv/bin/modal run modal_p0_124m.py --mode smoke
+
+  # 2. Full 4-arm Seed-0 500M-token H100 pre-flight (~$10-$11 total, parallel H100s):
+  MODAL_CONFIG_PATH=/Users/peterwei/wokshop/state-gated-rope/.modal.toml \\
+    /Users/peterwei/wokshop/state-gated-rope/.venv/bin/modal run modal_p0_124m.py --mode train
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+_REPO_DIR = Path(__file__).resolve().parent
+if str(_REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(_REPO_DIR))
+
+_SIBLING_MODAL = _REPO_DIR.parent / "state-gated-rope" / ".modal.toml"
+if "MODAL_CONFIG_PATH" not in os.environ and _SIBLING_MODAL.exists():
+    os.environ["MODAL_CONFIG_PATH"] = str(_SIBLING_MODAL)
+
+import modal
+import numpy as np
+import torch
+
+H100_RATE_PER_SEC = 4.29 / 3600.0
+DATA_VOL_NAME = "state-gated-rope-fineweb-cache"  # strictly READ-ONLY!
+OUT_VOL_NAME = "kairos-lm-vol"
+
+app = modal.App("kairos-lm-p0-124m")
+data_vol = modal.Volume.from_name(DATA_VOL_NAME, create_if_missing=False)
+out_vol = modal.Volume.from_name(OUT_VOL_NAME, create_if_missing=True)
+
+gpu_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install(
+        "torch>=2.5.0",
+        "triton>=3.1.0",
+        "numpy",
+        "einops",
+        "flash-linear-attention",
+        "tiktoken",
+        "datasets",
+    )
+    .add_local_python_source("kairos_lm")
+)
+
+
+def benchmark_throughput(model: Any, seq_len: int, batch_size: int, device: str = "cuda", n_warmup: int = 3, n_iters: int = 8) -> float:
+    model.train()
+    x = torch.randint(0, 50304, (batch_size, seq_len), device=device)
+    y = torch.randint(0, 50304, (batch_size, seq_len), device=device)
+    for _ in range(n_warmup):
+        model.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            _, loss, _ = model(x, targets=y)
+        loss.backward()
+    torch.cuda.synchronize()
+    t0 = time.time()
+    for _ in range(n_iters):
+        model.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            _, loss, _ = model(x, targets=y)
+        loss.backward()
+    torch.cuda.synchronize()
+    dt = time.time() - t0
+    model.zero_grad(set_to_none=True)
+    return round((n_iters * batch_size * seq_len) / dt, 1)
+
+
+@app.function(
+    image=gpu_image,
+    gpu="H100",
+    volumes={"/cache": data_vol, "/vol": out_vol},
+    timeout=900,
+)
+def run_p0_smoke_h100() -> Dict[str, Any]:
+    """H100 pre-flight: fp32 Triton/SO(3) parity vs CPU + 4-arm 124M compiled bf16 throughput at 1k/4k/16k."""
+    from kairos_lm.model import VALID_ARMS, KairosConfig, KairosLM, default_config
+
+    t0 = time.time()
+    data_vol.reload()
+    cache_dir = Path("/cache/fineweb_edu_gpt2")
+    shards = sorted(p.name for p in cache_dir.iterdir())
+    print(f"Verified read-only cache shards: {shards}", flush=True)
+
+    # 1. Pure-fp32 GPU Triton half-angle SO(3) vs CPU exact ref parity on 4L Arm 4
+    torch.set_float32_matmul_precision("highest")
+    torch.manual_seed(2026)
+    scfg = KairosConfig(
+        arm="kairos_hybrid3to1_so3", vocab_size=256, d_model=128, n_heads=8, n_layers=4, d_ff_per_layer=(256,) * 4, d_gate=16
+    )
+    m_cpu = KairosLM(scfg).float()
+    m_gpu = KairosLM(scfg).float()
+    m_gpu.load_state_dict(m_cpu.state_dict())
+    m_gpu = m_gpu.cuda()
+    xc = torch.randint(0, 256, (2, 64))
+    yc = torch.randint(0, 256, (2, 64))
+    lc, lossc, _ = m_cpu(xc, targets=yc, use_fla=False)
+    lossc.backward()
+    lg, lossg, _ = m_gpu(xc.cuda(), targets=yc.cuda(), use_fla=False)
+    lossg.backward()
+    fwd_err = float((lg.detach().cpu() - lc.detach()).norm().item() / max(1e-8, lc.detach().norm().item()))
+    ax_err = float(
+        (m_gpu.blocks[0].mixer.axis_proj.weight.grad.cpu() - m_cpu.blocks[0].mixer.axis_proj.weight.grad).norm().item()
+        / max(1e-8, m_cpu.blocks[0].mixer.axis_proj.weight.grad.norm().item())
+    )
+    print(f"Pure-fp32 GPU Triton vs CPU parity (Arm 4, T=64): fwd_rel={fwd_err:.2e}, axis_bwd_rel={ax_err:.2e}", flush=True)
+    assert fwd_err < 1e-4 and ax_err < 1e-4
+    del m_cpu, m_gpu
+    torch.cuda.empty_cache()
+
+    # 2. Full 4-arm 124M compiled bf16 throughput + VRAM across T=1k, 4k, 16k
+    torch.set_float32_matmul_precision("high")
+    bench: Dict[str, Any] = {}
+    for arm in VALID_ARMS:
+        cfg = default_config(arm)
+        m = KairosLM(cfg).cuda()
+        cm = torch.compile(m)
+        row: Dict[str, Any] = {
+            "params": m.count_parameters(),
+            "d_ff_per_layer": list(cfg.d_ff_per_layer),
+            "serving_state_b32_64k": m.kv_and_state_bytes(batch_size=32, seq_len=65536, kv_dtype_bytes=2),
+        }
+        for T_b, bs_b in [(1024, 32), (4096, 8), (16384, 2)]:
+            torch.cuda.reset_peak_memory_stats()
+            tps = benchmark_throughput(cm, seq_len=T_b, batch_size=bs_b, device="cuda")
+            vram = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 2)
+            row[f"T{T_b}_tok_s"] = tps
+            row[f"T{T_b}_vram_gb"] = vram
+            print(f"  124M {arm:28s} | T={T_b:5d} (B={bs_b:2d}) | {tps:10,.1f} tok/s | {vram:5.2f} GB", flush=True)
+        bench[arm] = row
+        del cm, m
+        torch.cuda.empty_cache()
+
+    el = round(time.time() - t0, 1)
+    return {
+        "gpu": torch.cuda.get_device_name(0),
+        "fp32_parity": {"fwd_rel": fwd_err, "axis_bwd_rel": ax_err},
+        "bench_124m": bench,
+        "elapsed_s": el,
+        "est_usd": round(el * H100_RATE_PER_SEC, 4),
+    }
+
+
+@app.function(
+    image=gpu_image,
+    gpu="H100",
+    volumes={"/cache": data_vol, "/vol": out_vol},
+    timeout=7200,
+)
+def train_and_audit_p0_arm(
+    arm: str,
+    seed: int = 0,
+    steps: int = 7630,
+    python_mix_frac: float = 0.15,
+    force_retrain: bool = False,
+) -> Dict[str, Any]:
+    """Train 500M-token 124M arm (85% FineWeb-Edu + 15% Python) + full D1a/D2a/D2b/KV/code audit."""
+    import tiktoken
+    from datasets import load_dataset
+    from kairos_lm.eval_suite import (
+        build_bpe_indentation_tables,
+        build_clean_counterfactual_suite,
+        build_prefix_utilization_masks,
+        eval_full_disjoint_shard,
+        eval_lambada_openai,
+        eval_per_position_lm_loss,
+        eval_single_doc_16k,
+        eval_structured_code_stratified,
+        evaluate_bpe_fewshot_unadapted_kv,
+        evaluate_d1a_calibrated,
+        evaluate_d2_shadow_vault_and_mask2k,
+        evaluate_lm_loss_131m,
+    )
+    from kairos_lm.model import KairosLM, default_config
+
+    torch.set_float32_matmul_precision("high")
+    t_total0 = time.time()
+    data_vol.reload()
+    out_vol.reload()
+
+    cache_dir = Path("/cache/fineweb_edu_gpt2")
+    train_mm = np.memmap(cache_dir / "train_505M.bin", dtype=np.uint16, mode="r")
+    val_mm = np.memmap(cache_dir / "val_5M.bin", dtype=np.uint16, mode="r")
+    code_mm = np.memmap(cache_dir / "val_python_structured_2M.bin", dtype=np.uint16, mode="r")
+    py_train_mm = np.memmap(cache_dir / "train_python_85M_preflight.bin", dtype=np.uint16, mode="r") if python_mix_frac > 0 else None
+    docs16k = np.load(cache_dir / "val_single_doc_16k_n64.npy")
+    cues = json.loads((cache_dir / "cues_meta.json").read_text())
+
+    mix_tag = f"_py{int(round(python_mix_frac * 100))}" if python_mix_frac > 0 else ""
+    ckpt_dir = Path("/vol/kairos_p0_124m/checkpoints")
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = ckpt_dir / f"{arm}{mix_tag}_{steps}steps_s{seed}.pt"
+
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+
+    cfg = default_config(arm)
+    fp32_keep_tokens = (
+        "norm", "bias", "eps_logit", "spiral_eta", "gamma_logit", "alpha",
+        "ssmax_logit", "axis_proj", "band_mix", "so3_gate", "consult_gate", "lin_gate",
+    )
+
+    if ckpt_path.exists() and not force_retrain:
+        obj = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        train_wall_sec = float(obj["train_wall_sec"])
+        val_131m = obj["val_131m"]
+        tps_1k = obj["throughput"]["tok_per_sec_T1024"]
+        tps_4k = obj["throughput"]["tok_per_sec_T4096"]
+        tps_16k = obj["throughput"]["tok_per_sec_T16384"]
+        nan_steps = int(obj.get("nan_steps", 0))
+        print(f"[{arm}{mix_tag} s{seed}] Loaded cached ckpt (FW 1.31M={val_131m['val_loss_nats']:.4f})", flush=True)
+    else:
+        raw_model = KairosLM(cfg).cuda()
+        comp_model = torch.compile(raw_model)
+        opt = torch.optim.AdamW(raw_model.build_param_groups(weight_decay=0.1), lr=6e-4, betas=(0.9, 0.95), fused=True)
+
+        seq_len, micro_bs, grad_accum = 1024, 32, 2
+        lr_max, lr_min = 6e-4, 6e-5
+        warmup = min(200, max(1, steps // 10))
+        rng = np.random.default_rng(1000 + 31 * seed)
+        py_rng = np.random.default_rng(2000 + 31 * seed) if py_train_mm is not None else None
+        tokens_per_step = micro_bs * grad_accum * seq_len
+        max_start = max(1, len(train_mm) - seq_len - 2)
+        max_py_start = max(1, len(py_train_mm) - seq_len - 2) if py_train_mm is not None else 0
+
+        t_train0 = time.time()
+        running_loss = 0.0
+        nan_steps = 0
+        comp_model.train()
+
+        for step in range(1, steps + 1):
+            if step <= warmup:
+                lr = lr_max * (step / warmup)
+            else:
+                prog = (step - warmup) / max(1, steps - warmup)
+                lr = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * prog))
+            for pg in opt.param_groups:
+                pg["lr"] = lr
+
+            opt.zero_grad(set_to_none=True)
+            step_loss = 0.0
+            for _ in range(grad_accum):
+                if py_train_mm is None or py_rng is None:
+                    starts = rng.integers(0, max_start, size=micro_bs)
+                    x_np = np.stack([train_mm[s : s + seq_len] for s in starts]).astype(np.int64)
+                    y_np = np.stack([train_mm[s + 1 : s + 1 + seq_len] for s in starts]).astype(np.int64)
+                else:
+                    is_py = py_rng.random(micro_bs) < python_mix_frac
+                    n_py = int(is_py.sum())
+                    n_fw = micro_bs - n_py
+                    px, py_ = [], []
+                    if n_fw > 0:
+                        fs = rng.integers(0, max_start, size=n_fw)
+                        px.append(np.stack([train_mm[s : s + seq_len] for s in fs]))
+                        py_.append(np.stack([train_mm[s + 1 : s + 1 + seq_len] for s in fs]))
+                    if n_py > 0:
+                        ps = py_rng.integers(0, max_py_start, size=n_py)
+                        px.append(np.stack([py_train_mm[s : s + seq_len] for s in ps]))
+                        py_.append(np.stack([py_train_mm[s + 1 : s + 1 + seq_len] for s in ps]))
+                    x_np = np.concatenate(px, axis=0).astype(np.int64)
+                    y_np = np.concatenate(py_, axis=0).astype(np.int64)
+                x = torch.from_numpy(x_np).to("cuda", non_blocking=True)
+                y = torch.from_numpy(y_np).to("cuda", non_blocking=True)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    _, loss, _ = comp_model(x, targets=y)
+                (loss / grad_accum).backward()
+                lv = float(loss.item())
+                if not math.isfinite(lv):
+                    nan_steps += 1
+                step_loss += lv / grad_accum
+
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            opt.step()
+            running_loss += step_loss
+
+            if step % 500 == 0 or step == steps:
+                denom = 500 if (step % 500 == 0) else (step % 500)
+                avg_l = running_loss / max(1, denom)
+                running_loss = 0.0
+                el = time.time() - t_train0
+                tps = (step * tokens_per_step) / max(1e-3, el)
+                print(f"[{arm}{mix_tag} s{seed}] step {step:4d}/{steps} | loss={avg_l:.4f} | lr={lr:.2e} | {tps:,.0f} tok/s ({el:.0f}s)", flush=True)
+
+        train_wall_sec = round(time.time() - t_train0, 2)
+        val_131m = evaluate_lm_loss_131m(raw_model, val_mm, seq_len=1024, batch_size=32, n_batches=40, device="cuda")
+        tps_1k = benchmark_throughput(comp_model, seq_len=1024, batch_size=32, device="cuda")
+        tps_4k = benchmark_throughput(comp_model, seq_len=4096, batch_size=8, device="cuda")
+        tps_16k = benchmark_throughput(comp_model, seq_len=16384, batch_size=2, device="cuda")
+
+        sd_save = {}
+        for k, v in raw_model.state_dict().items():
+            if v.is_floating_point() and v.ndim >= 2 and not any(tok in k for tok in fp32_keep_tokens):
+                sd_save[k] = v.detach().to(torch.bfloat16).cpu()
+            else:
+                sd_save[k] = v.detach().to(torch.float32).cpu()
+        torch.save(
+            {
+                "arm": arm,
+                "seed": seed,
+                "steps": steps,
+                "python_mix_frac": python_mix_frac,
+                "params": raw_model.count_parameters(),
+                "d_ff_per_layer": list(cfg.d_ff_per_layer),
+                "nan_steps": nan_steps,
+                "val_131m": val_131m,
+                "train_wall_sec": train_wall_sec,
+                "throughput": {"tok_per_sec_T1024": tps_1k, "tok_per_sec_T4096": tps_4k, "tok_per_sec_T16384": tps_16k},
+                "state_dict": sd_save,
+            },
+            ckpt_path,
+        )
+        out_vol.commit()
+        del comp_model, raw_model, opt
+        torch.cuda.empty_cache()
+
+    # Reload saved checkpoint for 100% unified post-training audit
+    obj = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    model = KairosLM(cfg)
+    model.load_state_dict(obj["state_dict"], strict=True)
+    model = model.to(device="cuda", dtype=torch.bfloat16).eval()
+    for n, p in model.named_parameters():
+        if p.ndim < 2 or any(tok in n for tok in fp32_keep_tokens):
+            p.data = p.data.float()
+
+    enc = tiktoken.get_encoding("gpt2")
+    indent_tables = build_bpe_indentation_tables(enc, enc.eot_token)
+    lambada_rows = [r["text"] for r in load_dataset("EleutherAI/lambada_openai", split="test")]
+    wt_ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="test")
+    wt_tokens = np.asarray(enc.encode_ordinary("\n\n".join(t for t in wt_ds["text"] if t)), dtype=np.uint16)
+
+    fw5m = eval_full_disjoint_shard(model, val_mm, seq_len=1024, device="cuda")
+    wt = eval_full_disjoint_shard(model, wt_tokens, seq_len=1024, device="cuda")
+    lam = eval_lambada_openai(model, enc, lambada_rows, device="cuda")
+    py_res = eval_structured_code_stratified(model, code_mm, indent_tables, seq_len=1024, device="cuda")
+
+    horizon = {
+        f"T{T_ext}": eval_per_position_lm_loss(model, val_mm, seq_len=T_ext, batch_size=bs, n_seqs=ns, device="cuda")
+        for T_ext, ns, bs in [(4096, 128, 4), (8192, 64, 2), (16384, 32, 1)]
+    }
+
+    doc16k_raw = eval_single_doc_16k(model, docs16k, device="cuda")
+    mask_bundle = build_prefix_utilization_masks(docs16k, target_len=1024, local_len=1024)
+    d2_raw = evaluate_d2_shadow_vault_and_mask2k(model, docs16k, mask_bundle, device="cuda")
+    cf_suite = build_clean_counterfactual_suite(docs16k, enc, horizons=(1024, 2048, 4096, 8192, 16384), n_pairs=128)
+    d1a_raw = evaluate_d1a_calibrated(model, docs16k, cf_suite, device="cuda")
+    fs_kv_raw = evaluate_bpe_fewshot_unadapted_kv(model, val_mm, cues, (1024, 4096, 8192, 16384), 16, 128, 3, "cuda")
+
+    model.set_vault_mscale(True, orig_max_len=1024)
+    doc16k_vm = eval_single_doc_16k(model, docs16k, device="cuda")
+    d2_vm = evaluate_d2_shadow_vault_and_mask2k(model, docs16k, mask_bundle, device="cuda")
+    d1a_vm = evaluate_d1a_calibrated(model, docs16k, cf_suite, device="cuda")
+    fs_kv_vm = evaluate_bpe_fewshot_unadapted_kv(model, val_mm, cues, (4096, 8192, 16384), 16, 128, 3, "cuda")
+    model.set_vault_mscale(False, orig_max_len=1024)
+
+    # 12-Layer X-Ray on mixed FW + Python batch
+    rng_x = np.random.default_rng(777)
+    x_fw = np.stack([val_mm[s : s + 512] for s in rng_x.integers(0, len(val_mm) - 514, size=8)])
+    x_py = np.stack([code_mm[s : s + 512] for s in rng_x.integers(0, len(code_mm) - 514, size=8)])
+    x_probe = torch.from_numpy(np.concatenate([x_fw, x_py], axis=0).astype(np.int64)).cuda()
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        _, _, diags = model(x_probe, return_diagnostics=True)
+    xray: Dict[str, Any] = {}
+    u1_axes: List[Optional[torch.Tensor]] = []
+    for li, d in enumerate(diags or []):
+        for k, v in d.items():
+            if k != "omega_raw":
+                xray[f"L{li}_{k}"] = round(float(v.item()), 4)
+        if "omega_raw" in d:
+            w = d["omega_raw"].float()
+            _, H_, _, B4_, _ = w.shape
+            u1 = torch.zeros(1, H_, 1, B4_, 3, device="cuda", dtype=torch.float32)
+            for hi in range(H_):
+                for bi in range(B4_):
+                    _, _, vh = torch.linalg.svd(w[:, hi, :, bi, :].reshape(-1, 3), full_matrices=False)
+                    u1[0, hi, 0, bi] = vh[0]
+            u1_axes.append(u1)
+        else:
+            u1_axes.append(None)
+
+    # Zero-retrain causal knockouts on Arm 4 (SO(3))
+    knockouts: Dict[str, Any] = {}
+    if arm == "kairos_hybrid3to1_so3":
+        for ko_name in ("abelianize_rank1", "zero_gauge"):
+            model.set_knockout(ko_name, u1_axes if ko_name == "abelianize_rank1" else None)
+            ko_fw = evaluate_lm_loss_131m(model, val_mm, seq_len=1024, batch_size=32, n_batches=40, device="cuda")
+            ko_py = eval_structured_code_stratified(model, code_mm, indent_tables, seq_len=1024, device="cuda", max_chunks=600)
+            ko_4k = eval_per_position_lm_loss(model, val_mm, seq_len=4096, batch_size=4, n_seqs=64, device="cuda")
+            knockouts[f"KO_{ko_name}"] = {
+                "fw_131m_nats": ko_fw["val_loss_nats"],
+                "fw_131m_delta": round(ko_fw["val_loss_nats"] - val_131m["val_loss_nats"], 4),
+                "py_all_nll": ko_py["code_all_nll"],
+                "py_all_delta": round(ko_py["code_all_nll"] - py_res["code_all_nll"], 4),
+                "py_ind12_nll": ko_py["code_first_tok_indent12_nll"],
+                "py_ind12_delta": round(ko_py["code_first_tok_indent12_nll"] - py_res["code_first_tok_indent12_nll"], 4),
+                "stream4k_q4_nats": ko_4k["stream_quarter_means_nats"][3],
+                "stream4k_q4_delta": round(ko_4k["stream_quarter_means_nats"][3] - horizon["T4096"]["stream_quarter_means_nats"][3], 4),
+            }
+        model.set_knockout(None)
+
+    total_sec = round(time.time() - t_total0, 2)
+    out = {
+        "arm": arm,
+        "seed": seed,
+        "steps": steps,
+        "python_mix_frac": python_mix_frac,
+        "params": int(obj["params"]),
+        "d_ff_per_layer": list(cfg.d_ff_per_layer),
+        "serving_state_b32_64k": model.kv_and_state_bytes(batch_size=32, seq_len=65536, kv_dtype_bytes=2),
+        "nan_steps": nan_steps,
+        "train_wall_sec": train_wall_sec,
+        "total_wall_sec": total_sec,
+        "est_usd": round(total_sec * H100_RATE_PER_SEC, 3),
+        "throughput": {"T1024": tps_1k, "T4096": tps_4k, "T16384": tps_16k},
+        "fineweb_1_31M": val_131m,
+        "fineweb_full_5M": fw5m,
+        "wikitext103": wt,
+        "lambada": lam,
+        "python_code": py_res,
+        "horizon_4k_8k_16k": horizon,
+        "doc16k_n64_raw": doc16k_raw,
+        "doc16k_n64_vault_mscale": doc16k_vm,
+        "d2_audit_raw": d2_raw,
+        "d2_audit_vault_mscale": d2_vm,
+        "d1a_counterfactual_raw": d1a_raw,
+        "d1a_counterfactual_vault_mscale": d1a_vm,
+        "fewshot3_kv_raw": fs_kv_raw,
+        "fewshot3_kv_vault_mscale": fs_kv_vm,
+        "xray": xray,
+        "knockouts": knockouts,
+    }
+    res_dir = Path("/vol/kairos_p0_124m/results")
+    res_dir.mkdir(parents=True, exist_ok=True)
+    (res_dir / f"{arm}{mix_tag}_{steps}steps_s{seed}.json").write_text(json.dumps(out, indent=2))
+    out_vol.commit()
+
+    nv_dm = d2_raw["d2a_mass"]["buckets"]["all_target"]["nonvault_mean_dist_mass"]
+    tr2k_all = d2_raw["d2b_losses"]["all_target"]["paired_deltas"]["truncate_2k_minus_intact"]["mean"]
+    cf16_raw = d1a_raw["T16384"]["cal_neutral"]["both_way_acc"]
+    cf16_vm = d1a_vm["T16384"]["cal_neutral"]["both_way_acc"]
+    print(
+        f"=== DONE {arm} ({total_sec:.0f}s, ~${out['est_usd']:.2f}) | FW5M={fw5m['nll_nats']:.4f} | WT103={wt['ppl']} | "
+        f"LAM={lam['acc']:.4f}/{lam['ppl']} | Py={py_res['code_all_nll']:.4f} (ind12={py_res['code_first_tok_indent12_nll']:.4f}) | "
+        f"16kQ4={doc16k_raw['quarter_means_nats'][3]}/{doc16k_vm['quarter_means_nats'][3]} | "
+        f"nvDistMass={nv_dm:.4f} | tr2k-16k={tr2k_all:+.4f} | D1a16kBoth={cf16_raw:.3f}/{cf16_vm:.3f} ===",
+        flush=True,
+    )
+    return out
+
+
+@app.local_entrypoint()
+def main(
+    mode: str = "smoke",
+    arms: str = "",
+    steps: int = 7630,
+    seed: int = 0,
+    python_mix_frac: float = 0.15,
+    out: str = "results/p0_124m_seed0.json",
+) -> None:
+    from kairos_lm.model import VALID_ARMS
+
+    out_path = Path(_REPO_DIR) / out
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if mode == "smoke":
+        res = run_p0_smoke_h100.remote()
+        smoke_path = Path(_REPO_DIR) / "results/p0_124m_smoke_h100.json"
+        smoke_path.write_text(json.dumps(res, indent=2))
+        print(f"Saved H100 smoke report -> {smoke_path} (est ${res['est_usd']:.3f})")
+        return
+
+    arm_list = [a.strip() for a in arms.split(",") if a.strip()] if arms.strip() else list(VALID_ARMS)
+    futs = [
+        train_and_audit_p0_arm.spawn(arm=arm, seed=seed, steps=steps, python_mix_frac=python_mix_frac)
+        for arm in arm_list
+    ]
+    results = [f.get() for f in futs]
+    total_usd = round(sum(r["est_usd"] for r in results), 3)
+    payload = {
+        "mode": "p0_124m_4arm_seed0",
+        "seed": seed,
+        "steps": steps,
+        "python_mix_frac": python_mix_frac,
+        "total_est_usd": total_usd,
+        "runs": results,
+    }
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(f"Saved Kairos Phase-0 124M results -> {out_path} (total est ${total_usd:.2f})")

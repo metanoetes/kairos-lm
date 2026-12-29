@@ -1,0 +1,131 @@
+{
+  "gpu": "NVIDIA H200",
+  "fp32_parity": {
+    "fwd_rel": 1.3314463127691709e-06,
+    "axis_bwd_rel": 2.1823755365511853e-06
+  },
+  "bench_124m": {
+    "kairos_softmax_deepfloor": {
+      "params": 123902712,
+      "d_ff_per_layer": [
+        2064,
+        2064,
+        2064,
+        2064,
+        2064,
+        2064,
+        2064,
+        2064,
+        2064,
+        2064,
+        2064,
+        2048
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 12,
+        "n_gdn_layers": 0,
+        "kv_gb": 77.3094,
+        "gdn_fp32_state_gb": 0.0,
+        "total_gb": 77.3094
+      },
+      "T1024_tok_s": 368638.5,
+      "T1024_vram_gb": 32.18,
+      "T4096_tok_s": 263327.8,
+      "T4096_vram_gb": 32.14,
+      "T16384_tok_s": 182578.9,
+      "T16384_vram_gb": 32.14
+    },
+    "hybrid3to1_gdn_nope_gated": {
+      "params": 123885792,
+      "d_ff_per_layer": [
+        2048,
+        2048,
+        2048,
+        2048,
+        2048,
+        2048,
+        2048,
+        2048,
+        2048,
+        2048,
+        2048,
+        2048
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 3,
+        "n_gdn_layers": 9,
+        "kv_gb": 19.3274,
+        "gdn_fp32_state_gb": 0.0619,
+        "total_gb": 19.3893
+      },
+      "T1024_tok_s": 284789.8,
+      "T1024_vram_gb": 29.93,
+      "T4096_tok_s": 270996.6,
+      "T4096_vram_gb": 29.93,
+      "T16384_tok_s": 225453.5,
+      "T16384_vram_gb": 29.93
+    },
+    "kairos_hybrid3to1": {
+      "params": 123885876,
+      "d_ff_per_layer": [
+        2016,
+        2032,
+        2016,
+        2032,
+        2016,
+        2032,
+        2016,
+        2032,
+        2016,
+        2032,
+        2016,
+        2032
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 3,
+        "n_gdn_layers": 9,
+        "kv_gb": 19.3274,
+        "gdn_fp32_state_gb": 0.0619,
+        "total_gb": 19.3893
+      },
+      "T1024_tok_s": 263137.1,
+      "T1024_vram_gb": 31.18,
+      "T4096_tok_s": 253770.0,
+      "T4096_vram_gb": 31.18,
+      "T16384_tok_s": 216284.5,
+      "T16384_vram_gb": 31.18
+    },
+    "kairos_hybrid3to1_so3": {
+      "params": 123896280,
+      "d_ff_per_layer": [
+        2016,
+        2016,
+        2016,
+        2016,
+        2016,
+        2016,
+        2016,
+        2016,
+        2016,
+        2016,
+        2016,
+        2032
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 3,
+        "n_gdn_layers": 9,
+        "kv_gb": 19.3274,
+        "gdn_fp32_state_gb": 0.0619,
+        "total_gb": 19.3893
+      },
+      "T1024_tok_s": 222735.8,
+      "T1024_vram_gb": 32.49,
+      "T4096_tok_s": 218393.9,
+      "T4096_vram_gb": 32.48,
+      "T16384_tok_s": 189684.4,
+      "T16384_vram_gb": 32.49
+    }
+  },
+  "elapsed_s": 225.0,
+  "est_usd": 0.2681
+}

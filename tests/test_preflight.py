@@ -1,0 +1,275 @@
+"""$0 Local Pre-Flight Test Suite for `kairos-lm` (`PREFLIGHT_CHECKLIST.md` & `PREREG_P0.md`)."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+from kairos_lm.clock_ops import (
+    DeepFlooredRoleSplitClock,
+    chunked_ema_prev_scan,
+    dekker_60_4_qk_pack,
+)
+from kairos_lm.eval_suite import (
+    build_bpe_indentation_tables,
+    build_clean_counterfactual_suite,
+    build_prefix_utilization_masks,
+    evaluate_d1a_calibrated,
+    evaluate_d2_shadow_vault_and_mask2k,
+    stratify_code_losses_numpy,
+)
+from kairos_lm.model import VALID_ARMS, KairosConfig, KairosLM, default_config
+
+
+def _tiny_cfg(arm: str) -> KairosConfig:
+    return KairosConfig(
+        arm=arm,
+        vocab_size=256,
+        d_model=128,
+        n_heads=8,
+        n_layers=4,
+        d_ff_per_layer=(256,) * 4,
+        d_gate=16,
+    )
+
+
+def test_124m_wgmma_alignment_and_param_parity() -> None:
+    counts = {}
+    for arm in VALID_ARMS:
+        cfg = default_config(arm)
+        assert cfg.d_model % 16 == 0
+        assert (cfg.d_model // cfg.n_heads) % 16 == 0
+        assert all(d % 16 == 0 for d in cfg.d_ff_per_layer)
+        m = KairosLM(cfg)
+        counts[arm] = m.count_parameters()
+    ref = counts["hybrid3to1_gdn_nope_gated"]
+    for arm, n in counts.items():
+        rel_diff = abs(n - ref) / float(ref)
+        assert rel_diff <= 0.0002, f"{arm}: {n:,} vs ref {ref:,} (rel={rel_diff:.6f} > 0.0002)"
+    # Verify 4x KV reduction on 3:1 hybrid arms vs 100% softmax at B=32, T=64k
+    sm_mem = KairosLM(default_config("kairos_softmax_deepfloor")).kv_and_state_bytes(32, 65536, 2)
+    hyb_mem = KairosLM(default_config("kairos_hybrid3to1")).kv_and_state_bytes(32, 65536, 2)
+    assert hyb_mem["kv_gb"] == pytest.approx(sm_mem["kv_gb"] / 4.0, rel=1e-4)
+    assert hyb_mem["total_gb"] < sm_mem["total_gb"] * 0.30
+
+
+@pytest.mark.parametrize("arm", VALID_ARMS)
+def test_exact_causality_zero_future_leak(arm: str) -> None:
+    torch.manual_seed(42)
+    m = KairosLM(_tiny_cfg(arm)).eval()
+    x1 = torch.randint(0, 256, (2, 24))
+    x2 = x1.clone()
+    x2[:, 12:] = (x2[:, 12:] + 17) % 256
+    with torch.no_grad():
+        l1, _, _ = m(x1, use_fla=False)
+        l2, _, _ = m(x2, use_fla=False)
+    diff_pre = float((l1[:, :12] - l2[:, :12]).abs().max().item())
+    diff_post = float((l1[:, 12:] - l2[:, 12:]).abs().max().item())
+    assert diff_pre == 0.0, f"{arm} leaked future tokens: max diff={diff_pre}"
+    assert diff_post > 1e-4, f"{arm} outputs insensitive to suffix perturbation"
+
+
+@pytest.mark.parametrize("T", [17, 128, 129, 300])
+def test_chunked_ema_scan_exactness_and_backward(T: int) -> None:
+    torch.manual_seed(7)
+    B, H, D = 2, 4, 8
+    u = torch.randn(B, H, T, D, requires_grad=True)
+    gamma = torch.linspace(0.2, 0.92, steps=H, requires_grad=True)
+
+    # Naive reference
+    s_ref = []
+    cur = torch.zeros(B, H, D)
+    g_v = gamma.view(1, H, 1)
+    for t in range(T):
+        s_ref.append(cur)
+        cur = g_v * cur + (1.0 - g_v) * u[:, :, t, :]
+    s_prev_ref = torch.stack(s_ref, dim=2)
+    last_ref = cur
+
+    s_prev_fast, last_fast = chunked_ema_prev_scan(u, gamma, chunk_size=128)
+    assert float((s_prev_fast - s_prev_ref).abs().max().item()) < 1e-5
+    assert float((last_fast - last_ref).abs().max().item()) < 1e-5
+
+    # Backward parity
+    w = torch.randn_like(s_prev_ref)
+    w_last = torch.randn_like(last_ref)
+    loss_ref = (s_prev_ref * w).sum() + (last_ref * w_last).sum()
+    du_ref, dg_ref = torch.autograd.grad(loss_ref, (u, gamma), retain_graph=True)
+    loss_fast = (s_prev_fast * w).sum() + (last_fast * w_last).sum()
+    du_fast, dg_fast = torch.autograd.grad(loss_fast, (u, gamma))
+    assert float((du_fast - du_ref).abs().max().item()) < 1e-4
+    assert float((dg_fast - dg_ref).abs().max().item()) < 1e-3
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_dekker_60_4_precision_and_grad_flow(dtype: torch.dtype) -> None:
+    torch.manual_seed(11)
+    B, H, T, Dh = 1, 4, 32, 64
+    q_c = torch.randn(B, H, T, 60, dtype=dtype)
+    k_c = torch.randn(B, H, T, 60, dtype=dtype)
+    v = torch.randn(B, H, T, Dh, dtype=dtype)
+    # Test huge 16k-like clock values (~10,000) where single-bf16 collapses!
+    clock = torch.linspace(10000.0, 10031.0, steps=T).view(1, 1, T).expand(B, H, T).clone().requires_grad_(True)
+    lambdas = torch.tensor([0.001, 0.01, 0.03, 0.06], requires_grad=True)
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 60, 2, dtype=torch.float32) / 64.0))
+    ssmax = torch.full((1, 1, T, 1), 1.35)
+
+    qf, kf, _ = dekker_60_4_qk_pack(q_c, k_c, v, clock, lambdas, inv_freq, vault_ssmax=ssmax, n_vault=1)
+    # Tail inner product / sqrt(64) must equal exact -lam * (C_m - C_n)
+    q_tail = qf[..., 60:].float()
+    k_tail = kf[..., 60:].float()
+    dots = torch.matmul(q_tail, k_tail.transpose(-2, -1)) / math.sqrt(64.0)
+    expected = -lambdas.view(1, H, 1, 1) * (clock.unsqueeze(-1) - clock.unsqueeze(-2))
+    tol = 2e-4 if dtype == torch.float32 else 1e-2
+    err = float((dots - expected).abs().max().item())
+    assert err < tol, f"Dekker error {err:.6f} >= {tol} for {dtype}"
+    if dtype == torch.bfloat16:
+        # Compare against naive single-bf16 rounding at lambda*C = 600 (error ~ 4.0 nats vs ~0.005 for Dekker!)
+        s_bf = float(torch.tensor(64.0 ** 0.25, dtype=torch.bfloat16).item())
+        z_single = (lambdas.view(1, H, 1) * clock * (8.0 / s_bf)).to(torch.bfloat16).float()
+        single_dots = (-(z_single.unsqueeze(-1) - z_single.unsqueeze(-2)) * s_bf) / 8.0
+        single_err = float((single_dots - expected).abs().max().item())
+        assert single_err > 100.0 * err, f"Expected >100x Dekker advantage over single-bf16: {single_err} vs {err}"
+
+    # Exact gradient wrt clock & lambdas (must be non-zero and match analytical formula without 2x double-count)
+    loss = (dots * torch.triu(torch.ones(T, T), diagonal=1)).sum()
+    dc, dlam = torch.autograd.grad(loss, (clock, lambdas))
+    loss_ref = (expected * torch.triu(torch.ones(T, T), diagonal=1)).sum()
+    dc_ref, dlam_ref = torch.autograd.grad(loss_ref, (clock, lambdas))
+    assert float((dc - dc_ref).abs().max().item() / max(1e-6, dc_ref.abs().max().item())) < 2e-2
+    assert float((dlam - dlam_ref).abs().max().item() / max(1e-6, dlam_ref.abs().max().item())) < 2e-2
+
+
+@pytest.mark.parametrize("clock_mode", ["ema", "linear"])
+def test_deep_floor_anti_shadow_vault_invariant(clock_mode: str) -> None:
+    clk = DeepFlooredRoleSplitClock(d_model=128, n_heads=12, mode=clock_mode, d_gate=16)
+    # Adversarially drive all learnable floor/lambda/gate parameters to -100!
+    with torch.no_grad():
+        clk.eps_logit.fill_(-100.0)
+        clk.spiral_eta.fill_(-100.0)
+        if clock_mode == "linear":
+            clk.lin_gate.bias.fill_(-100.0)
+        else:
+            clk.alpha.fill_(-100.0)
+    x = torch.randn(2, 32, 128)
+    g, _, lam = clk(x)
+    eps = clk.get_epsilons()
+
+    # Vault heads h=0..2 stay hard-zero floor
+    assert float(eps[:3].abs().max().item()) == 0.0
+    assert float(lam[:3].max().item()) < 1e-6
+    # Discourse heads h=3..9 obey strict >= 0.15 floor & >= 0.004 lambda
+    assert float(g[:, 3:10].min().item()) >= 0.15 - 1e-6
+    assert float(lam[3:10].min().item()) >= 0.004 - 1e-6
+    # Rulers h=10..11 obey strict >= 0.50 floor & >= 0.015 lambda
+    assert float(g[:, 10:].min().item()) >= 0.50 - 1e-6
+    assert float(lam[10:].min().item()) >= 0.015 - 1e-6
+    # Guaranteed >= 8.6 nats minimum damping at Delta_t = 14,336 for all non-vault heads
+    min_damp_14k = float((lam[3:] * eps[3:]).min().item()) * 14336.0
+    assert min_damp_14k >= 8.6 - 1e-3
+
+
+@pytest.mark.parametrize("arm", VALID_ARMS)
+def test_zero_dead_weights_and_clean_gradients(arm: str) -> None:
+    torch.manual_seed(123)
+    m = KairosLM(_tiny_cfg(arm))
+    x = torch.randint(0, 256, (2, 32))
+    y = torch.randint(0, 256, (2, 32))
+    _, loss, _ = m(x, targets=y, use_fla=False)
+    assert torch.isfinite(loss)
+    loss.backward()
+    dead = []
+    for name, p in m.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.grad is None or not torch.isfinite(p.grad).all() or float(p.grad.abs().max().item()) == 0.0:
+            dead.append(name)
+    assert not dead, f"{arm} has dead/NaN parameter gradients: {dead}"
+
+
+def test_arm4_so3_knockouts_and_restore() -> None:
+    torch.manual_seed(99)
+    m = KairosLM(_tiny_cfg("kairos_hybrid3to1_so3")).eval()
+    x = torch.randint(0, 256, (2, 24))
+    with torch.no_grad():
+        base_logits, _, diags = m(x, use_fla=False, return_diagnostics=True)
+    assert diags is not None and "omega_raw" in diags[0]
+
+    # Build rank-1 u1 axes matching modal_p0_124m.py
+    u1_axes = []
+    for d in diags:
+        if "omega_raw" in d:
+            w = d["omega_raw"].float()
+            _, H_, _, B4_, _ = w.shape
+            u1 = torch.zeros(1, H_, 1, B4_, 3)
+            for hi in range(H_):
+                for bi in range(B4_):
+                    _, _, vh = torch.linalg.svd(w[:, hi, :, bi, :].reshape(-1, 3), full_matrices=False)
+                    u1[0, hi, 0, bi] = vh[0]
+            u1_axes.append(u1)
+        else:
+            u1_axes.append(None)
+
+    m.set_knockout("abelianize_rank1", u1_axes)
+    with torch.no_grad():
+        ko_r1_logits, _, ko_r1_diags = m(x, use_fla=False, return_diagnostics=True)
+    assert float(ko_r1_diags[0]["eff_rank_omega"].item()) <= 1.05
+    assert float((ko_r1_logits - base_logits).abs().max().item()) > 1e-6
+
+    m.set_knockout("zero_gauge")
+    with torch.no_grad():
+        ko_z_logits, _, ko_z_diags = m(x, use_fla=False, return_diagnostics=True)
+    assert float(ko_z_diags[0]["omega_norm_max"].item()) == 0.0
+    assert float((ko_z_logits - base_logits).abs().max().item()) > 1e-6
+
+    m.set_knockout(None)
+    with torch.no_grad():
+        restored, _, _ = m(x, use_fla=False)
+    assert float((restored - base_logits).abs().max().item()) == 0.0
+
+
+@pytest.mark.parametrize("arm", VALID_ARMS)
+def test_d2_audit_parity_and_eval_suite_smoke(arm: str) -> None:
+    torch.manual_seed(7)
+    m = KairosLM(_tiny_cfg(arm)).eval()
+    docs = np.random.default_rng(0).integers(0, 256, size=(4, 65), dtype=np.int64)
+    bundle = build_prefix_utilization_masks(docs, target_len=16, local_len=16, top_k_common=10)
+    res = evaluate_d2_shadow_vault_and_mask2k(m, docs, bundle, device="cpu", use_bf16=False)
+    assert res["d2a_mass"]["parity_max_doc_nll_diff"] < 1e-4
+    assert "truncate_2k_minus_intact" in res["d2b_losses"]["all_target"]["paired_deltas"]
+
+
+def test_d1a_and_bpe_indentation_smoke() -> None:
+    import tiktoken
+
+    enc = tiktoken.get_encoding("gpt2")
+    tables = build_bpe_indentation_tables(enc, enc.eot_token)
+    sample_py = "def foo():\n    if True:\n        for i in range(3):\n            x = i + 1\n"
+    ids = np.asarray(enc.encode_ordinary(sample_py), dtype=np.int64)
+    xs = ids[:-1][None, :]
+    ys = ids[1:][None, :]
+    losses = np.ones_like(xs, dtype=np.float64) * 2.5
+    strat = stratify_code_losses_numpy(xs, ys, losses, tables)
+    assert strat["ind8_cnt"] >= 1 and strat["ind12_cnt"] >= 1
+
+    # D1a builder + evaluator on tiny GPT-2 vocab model
+    cfg = KairosConfig(
+        arm="kairos_hybrid3to1",
+        vocab_size=50304,
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        d_ff_per_layer=(128, 128),
+        d_gate=8,
+    )
+    m = KairosLM(cfg).eval()
+    prose = enc.encode_ordinary("The quick brown fox jumps over the lazy dog in a peaceful green forest. " * 20)
+    docs = np.asarray([prose[:193], prose[5:198]], dtype=np.int64)
+    suite = build_clean_counterfactual_suite(docs, enc, horizons=(128, 192), n_pairs=4, fact_offset=16)
+    res = evaluate_d1a_calibrated(m, docs, suite, device="cpu", use_bf16=False)
+    assert "T128" in res and "T192" in res
+    assert "cal_neutral" in res["T192"] and "cal_nobind" in res["T192"]

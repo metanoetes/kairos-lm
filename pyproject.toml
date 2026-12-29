@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kairos-lm"
+version = "0.1.0"
+description = "Kairos-LM: 3:1 Gated DeltaNet + Deep-Floored Event-Clock Role-Split Hybrid Language Models"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.5.0",
+    "numpy>=1.26.0",
+    "einops>=0.7.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "tiktoken>=0.7"]
+
+[tool.setuptools.packages.find]
+include = ["kairos_lm*"]
