@@ -727,7 +727,7 @@ def _build_kv_batch(
         seq.extend(cue_assign)
         xs[b] = np.asarray(seq[:target_seq_len], dtype=np.int64)
         ys[b] = latest[qk]
-        stale_all.append(hist[qk][:-1])
+        stale_all.append([v for v in hist[qk][:-1] if v != latest[qk]])
     return torch.from_numpy(xs), torch.from_numpy(ys), stale_all
 
 
@@ -743,28 +743,32 @@ def evaluate_bpe_fewshot_unadapted_kv(
     device: str = "cuda",
 ) -> Dict[str, float]:
     model.eval()
-    rng = np.random.default_rng(98765)
-    key_toks = cue_bundle["keys"]
-    val_toks = cue_bundle["values"]
-    demo_keys, demo_vals = key_toks[:6], val_toks[:6]
-    doc_keys, doc_vals = key_toks[6:], val_toks[6:]
+    all_keys = list(cue_bundle["keys"])
+    all_vals = list(cue_bundle.get("vals", cue_bundle.get("values", [])))
+    demo_keys, demo_vals = all_keys[: 2 * n_demos], all_vals[: 2 * n_demos]
+    doc_keys = all_keys[2 * n_demos :] if len(all_keys) >= 2 * n_demos + 8 else all_keys
+    doc_vals = all_vals[2 * n_demos :] if len(all_vals) >= 2 * n_demos + 8 else all_vals
     demo_seq: List[int] = []
-    for di in range(n_demos):
-        k1, k2 = demo_keys[(2 * di) % len(demo_keys)], demo_keys[(2 * di + 1) % len(demo_keys)]
-        v1, v2, v3 = demo_vals[(3 * di) % len(demo_vals)], demo_vals[(3 * di + 1) % len(demo_vals)], demo_vals[(3 * di + 2) % len(demo_vals)]
-        for k, v in ((k1, v1), (k2, v2), (k1, v3)):
-            demo_seq.extend(cue_bundle["prefix"] + [k] + cue_bundle["assign"] + [v])
-        demo_seq.extend(cue_bundle["query"] + [k1] + cue_bundle["assign"] + [v3])
-        demo_seq.extend(cue_bundle["query"] + [k2] + cue_bundle["assign"] + [v2])
+    for si in range(n_demos):
+        k0, k1 = demo_keys[2 * si], demo_keys[2 * si + 1]
+        v0, v1, v0_new = demo_vals[2 * si], demo_vals[2 * si + 1], demo_vals[(2 * si + 2) % len(demo_vals)]
+        demo_seq.extend(cue_bundle["prefix"] + [k0] + cue_bundle["assign"] + [v0])
+        demo_seq.extend(cue_bundle["prefix"] + [k1] + cue_bundle["assign"] + [v1])
+        demo_seq.extend(cue_bundle["prefix"] + [k0] + cue_bundle["assign"] + [v0_new])
+        if si % 2 == 0:
+            demo_seq.extend(cue_bundle["query"] + [k0] + cue_bundle["assign"] + [v0_new])
+        else:
+            demo_seq.extend(cue_bundle["query"] + [k1] + cue_bundle["assign"] + [v1])
     demo_arr = np.asarray(demo_seq, dtype=np.int64)
     demo_len = len(demo_arr)
 
-    results: Dict[str, float] = {}
+    results: Dict[str, float] = {"n_shots": n_demos}
     for T_eval in seq_lens:
         doc_len = T_eval - demo_len
-        eff_bs = min(batch_size, 4 if T_eval >= 8192 else (8 if T_eval >= 4096 else batch_size))
+        eff_bs = max(1, min(batch_size, (batch_size * 1024) // max(1024, T_eval)))
         n_batches = max(1, n_samples // eff_bs)
         for split in ("overwritten", "untouched"):
+            rng = np.random.default_rng(19000 + T_eval + (0 if split == "overwritten" else 53))
             correct = stale_hits = total = 0
             for _ in range(n_batches):
                 x_doc, y, stale = _build_kv_batch(
