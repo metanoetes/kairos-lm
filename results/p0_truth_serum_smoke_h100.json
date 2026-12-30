@@ -1,0 +1,103 @@
+{
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "parity": {
+    "fwd_rel": 9.959539646640653e-07,
+    "max_grad_rel": 7.724200169176479e-06,
+    "max_grad_abs": 1.1371432151463523e-07,
+    "worst_param": "blocks.3.mixer.qk_v_shift.weight"
+  },
+  "bench": {
+    "kairos_v042b": {
+      "params": 123892566,
+      "d_ff": [
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 12,
+        "n_gdn_layers": 0,
+        "kv_gb": 77.3094,
+        "gdn_fp32_state_gb": 0.0,
+        "total_gb": 77.3101,
+        "ring2048_kv_gb": 18.0187,
+        "ring2048_total_gb": 18.0195
+      },
+      "T1024_tok_s": 389810.4,
+      "T1024_vram_gb": 24.24,
+      "T4096_tok_s": 307173.5,
+      "T4096_vram_gb": 24.21
+    },
+    "headwise_swa512_nope_canon_v0": {
+      "params": 123871796,
+      "d_ff": [
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 12,
+        "n_gdn_layers": 0,
+        "kv_gb": 77.3094,
+        "gdn_fp32_state_gb": 0.0,
+        "total_gb": 77.3101,
+        "ring2048_kv_gb": 16.5843,
+        "ring2048_total_gb": 16.585
+      },
+      "T1024_tok_s": 314910.8,
+      "T1024_vram_gb": 25.07,
+      "T4096_tok_s": 290684.1,
+      "T4096_vram_gb": 25.25
+    },
+    "rope_ssmax_canon_v0": {
+      "params": 123902772,
+      "d_ff": [
+        2064,
+        2048,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048,
+        2048
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 12,
+        "n_gdn_layers": 0,
+        "kv_gb": 77.3094,
+        "gdn_fp32_state_gb": 0.0,
+        "total_gb": 77.3124,
+        "ring2048_kv_gb": 77.3094,
+        "ring2048_total_gb": 77.3124
+      },
+      "T1024_tok_s": 318385.3,
+      "T1024_vram_gb": 25.52,
+      "T4096_tok_s": 275359.8,
+      "T4096_vram_gb": 25.52
+    }
+  },
+  "elapsed_s": 479.9,
+  "est_usd": 0.5719
+}
