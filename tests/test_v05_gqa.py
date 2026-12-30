@@ -21,6 +21,7 @@ from kairos_lm.v05_gqa import (
     dequantize_fp8_v,
     dequantize_hybrid_fp8_bf16_k,
     preset_v05_config,
+    preset_v05_flagship,
     quantize_fp8_v,
     quantize_hybrid_fp8_bf16_k,
 )
@@ -84,6 +85,11 @@ def test_v05_scale_presets_wgmma_param_parity_and_kv_compression() -> None:
                 # Verify 1 ruler KV head + remaining discourse KV heads!
                 assert blk.mixer.clock.n_ruler == 1
                 assert blk.mixer.clock.n_disc >= 1
+
+    # Verify promoted V05K-G5 flagship preset (linear + gqa_tdiff + static tau)
+    for sc in ("124m", "350m", "1.2b"):
+        fl = preset_v05_flagship(sc)
+        assert fl.arch == "kairos_v05" and fl.chron_decay == "linear" and fl.arb_mode == "gqa_tdiff" and fl.chron_ssmax_mode == "static"
 
     # Verify 1.2B B=32, 64k KV compression: ~7x vs 16:4 GQA bf16!
     with torch.device("meta"):

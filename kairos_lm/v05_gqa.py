@@ -1098,6 +1098,18 @@ def preset_v05_config(
     return probe
 
 
+def preset_v05_flagship(scale: str = "350m", ring_window: int = 2048) -> KairosV05Config:
+    """Return the empirically promoted `Kairos v0.5` flagship config (`V05K-G5`: linear + `gqa_tdiff` + static tau)."""
+    return preset_v05_config(
+        scale=scale,
+        arch="kairos_v05",
+        chron_decay="linear",
+        arb_mode="gqa_tdiff",
+        chron_ssmax_mode="static",
+        ring_window=ring_window,
+    )
+
+
 class KairosV05LM(nn.Module):
     """Kairos v0.5 (`350M` / `1.2B`, `16:4` GQA, `Muon-Kairos`, `Kairos-Serve` `T=1` `CUDAGraph` Decode)."""
 
