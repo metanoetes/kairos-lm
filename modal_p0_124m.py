@@ -162,7 +162,7 @@ def run_p0_smoke_h100() -> Dict[str, Any]:
     volumes={"/cache": data_vol, "/vol": out_vol},
     timeout=1800,
 )
-def run_v04_smoke_and_reaudit() -> Dict[str, Any]:
+def run_v04_smoke_and_reaudit(bench_only: bool = False) -> Dict[str, Any]:
     """H100 `$0.40` pre-flight: compiled speed on v0.3.1/v0.4 arms + saved v0.3 true-SWA & YaRN(apply_mscale=False) re-audit."""
     import tiktoken
     from kairos_lm.eval_suite import (
@@ -202,6 +202,15 @@ def run_v04_smoke_and_reaudit() -> Dict[str, Any]:
         bench[arm] = row
         del cm, m
         torch.cuda.empty_cache()
+
+    if bench_only:
+        el = round(time.time() - t0, 1)
+        return {
+            "gpu": torch.cuda.get_device_name(0),
+            "bench_124m": bench,
+            "elapsed_s": el,
+            "est_usd": round(el * H100_RATE_PER_SEC, 4),
+        }
 
     # 2. Re-audit saved v0.3 checkpoints: (a) true_swa_nonvault on kairos_v03_softmax, (b) Peng YaRN(apply_mscale=False) on RoPE+SSMax
     cache_dir = Path("/cache/fineweb_edu_gpt2")
@@ -623,10 +632,17 @@ def main(
         return
 
     if mode == "smoke_v04":
-        res = run_v04_smoke_and_reaudit.remote()
+        res = run_v04_smoke_and_reaudit.remote(bench_only=False)
         smoke_path = Path(_REPO_DIR) / "results/p0_v04_smoke_and_reaudit.json"
         smoke_path.write_text(json.dumps(res, indent=2))
         print(f"Saved H100 v0.4 smoke + re-audit report -> {smoke_path} (est ${res['est_usd']:.3f})")
+        return
+
+    if mode == "bench_v04":
+        res = run_v04_smoke_and_reaudit.remote(bench_only=True)
+        smoke_path = Path(_REPO_DIR) / "results/p0_v04_bench_h100.json"
+        smoke_path.write_text(json.dumps(res, indent=2))
+        print(f"Saved H100 v0.4 speed bench -> {smoke_path} (est ${res['est_usd']:.3f})")
         return
 
     raw_specs = [a.strip() for a in arms.split(",") if a.strip()] if arms.strip() else list(VALID_ARMS)

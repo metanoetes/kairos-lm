@@ -562,6 +562,7 @@ def apply_clock_rotary_qk_f32(
 
 
 _S_BF16_CACHE: dict[int, float] = {
+    16: float(torch.tensor(16.0 ** 0.25, dtype=torch.bfloat16).item()),
     32: float(torch.tensor(32.0 ** 0.25, dtype=torch.bfloat16).item()),
     64: float(torch.tensor(64.0 ** 0.25, dtype=torch.bfloat16).item()),
     128: float(torch.tensor(128.0 ** 0.25, dtype=torch.bfloat16).item()),
@@ -645,13 +646,63 @@ def dekker_60_4_qk_pack(
             zk_hi = z_k_full.to(out_dtype)
             zk_lo = torch.zeros_like(zk_hi)
 
-    s_t = torch.tensor(s_bf16, device=zq_hi.device, dtype=out_dtype).expand_as(zq_hi)
+    s_t = torch.full_like(zq_hi, s_bf16)
     q_tail = torch.stack([-zq_hi, s_t, -zq_lo, s_t], dim=-1)
     k_tail = torch.stack([s_t, zk_hi, s_t, zk_lo], dim=-1)
 
     q_full = torch.cat([q_rot.to(out_dtype), q_tail], dim=-1)
     k_full = torch.cat([k_rot.to(out_dtype), k_tail], dim=-1)
     return q_full, k_full, v_full
+
+
+def pack_zero_rope_dekker_60_4(
+    q_c: torch.Tensor,
+    k_c: torch.Tensor,
+    clock_f32: torch.Tensor,
+    lambdas_f32: torch.Tensor,
+    ssmax_f32: torch.Tensor,
+    d_head: int = 64,
+    out_dtype: Optional[torch.dtype] = None,
+    key_bias_f32: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Zero-cat, zero-trig 60+4 Dekker packer specifically for Zero-RoPE Chronicle head(s)."""
+    B, H, T, d_c = q_c.shape
+    assert d_head - d_c == 4
+    dt = out_dtype if out_dtype is not None else q_c.dtype
+    scale_q = math.sqrt(float(d_head) / float(d_c))
+    q_scaled = (q_c.float() * (scale_q * ssmax_f32)).to(dt)
+    k_scaled = k_c.to(dt)
+
+    s_bf16 = _S_BF16_CACHE.get(d_head)
+    if s_bf16 is None:
+        s_bf16 = float(torch.tensor(float(d_head) ** 0.25, dtype=torch.bfloat16).item())
+        _S_BF16_CACHE[d_head] = s_bf16
+    z_scale = math.sqrt(float(d_head)) / s_bf16
+    lam_b = lambdas_f32.view(1, H, 1) if lambdas_f32.ndim == 1 else lambdas_f32
+    z_q_full = (lam_b * clock_f32) * z_scale
+    z_k_full = z_q_full if key_bias_f32 is None else (z_q_full + key_bias_f32 * z_scale)
+
+    if dt == torch.bfloat16:
+        zq_hi = z_q_full.detach().to(torch.bfloat16)
+        zq_lo = (z_q_full - zq_hi.float()).to(torch.bfloat16)
+        if key_bias_f32 is None:
+            zk_hi, zk_lo = zq_hi, zq_lo
+        else:
+            zk_hi = z_k_full.detach().to(torch.bfloat16)
+            zk_lo = (z_k_full - zk_hi.float()).to(torch.bfloat16)
+    else:
+        zq_hi = z_q_full.to(dt)
+        zq_lo = torch.zeros_like(zq_hi)
+        if key_bias_f32 is None:
+            zk_hi, zk_lo = zq_hi, zq_lo
+        else:
+            zk_hi = z_k_full.to(dt)
+            zk_lo = torch.zeros_like(zk_hi)
+
+    s_t = torch.full_like(zq_hi, s_bf16)
+    q_tail = torch.stack([-zq_hi, s_t, -zq_lo, s_t], dim=-1)
+    k_tail = torch.stack([s_t, zk_hi, s_t, zk_lo], dim=-1)
+    return torch.cat([q_scaled, q_tail], dim=-1), torch.cat([k_scaled, k_tail], dim=-1)
 
 
 def pack_nope_62_2_salience(
@@ -685,7 +736,7 @@ def pack_nope_62_2_salience(
     else:
         b_hi = b_scaled.to(dt)
         b_lo = torch.zeros_like(b_hi)
-    s_t = torch.tensor(s_bf16, device=q_c.device, dtype=dt).expand_as(b_hi)
+    s_t = torch.full_like(b_hi, s_bf16)
     q_tail = torch.stack([s_t, s_t], dim=-1)
     k_tail = torch.stack([b_hi, b_lo], dim=-1)
     return torch.cat([q_scaled, q_tail], dim=-1), torch.cat([k_scaled, k_tail], dim=-1)

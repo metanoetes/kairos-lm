@@ -32,6 +32,7 @@ from .clock_ops import (
     apply_standard_rope_yarn,
     dekker_60_4_qk_pack,
     pack_nope_62_2_salience,
+    pack_zero_rope_dekker_60_4,
     run_unmodified_gdn,
 )
 from .quat_ops import apply_ko_omega, smooth_norm_clamp
@@ -392,7 +393,7 @@ class KairosSoftmaxLayer(nn.Module):
             inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.d_c, 2, dtype=torch.float32) / self.d_head))
             self.register_buffer("inv_freq", inv_freq, persistent=False)
         elif mode in ("kairos_v031", "kairos_v031_noconv"):
-            # L2-L11: Fast transpose-free shift-add (or no conv) + Bounded Log-Space Linear Chronicle + unified RoleHeadRMSNorm
+            # L2-L11: Fast transpose-free shift-add (or no conv) + Bounded Log-Space Linear Chronicle + zero-cat split
             self.d_c = self.d_head - 4
             self.n_dekker = self.n_chronicle + self.n_nonvault
             self.d_q_nope = self.n_pure_nope * self.d_head
@@ -409,8 +410,10 @@ class KairosSoftmaxLayer(nn.Module):
                 self.v_k_shift = None
             self.q_norm_v = HeadRMSNorm(self.d_head)
             self.k_norm_v = HeadRMSNorm(self.d_head)
-            self.q_norm_dk = RoleHeadRMSNorm(self.n_dekker, self.d_c)
-            self.k_norm_dk = RoleHeadRMSNorm(self.n_dekker, self.d_c)
+            self.q_norm_chron = HeadRMSNorm(self.d_c)
+            self.k_norm_chron = HeadRMSNorm(self.d_c)
+            self.q_norm_nv = HeadRMSNorm(self.d_c)
+            self.k_norm_nv = HeadRMSNorm(self.d_c)
             self.clock = DeepFlooredRoleSplitClock(
                 d_model,
                 self.n_dekker,
@@ -422,6 +425,9 @@ class KairosSoftmaxLayer(nn.Module):
                 chronicle_lam_init=0.00047,
                 chronicle_lam_max=0.0015,
             )
+            vf_disc = torch.zeros((1, self.n_nonvault, 1), dtype=torch.bool)
+            vf_disc[:, : self.clock.n_disc, :] = True
+            self.register_buffer("vf_disc_mask", vf_disc, persistent=False)
             inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.d_c, 2, dtype=torch.float32) / self.d_head))
             self.register_buffer("inv_freq", inv_freq, persistent=False)
             self.ssmax_logit = nn.Parameter(_inv_softplus(torch.full((self.n_vault,), 0.18)))
@@ -441,12 +447,17 @@ class KairosSoftmaxLayer(nn.Module):
             self.v_k_shift = VaultShiftConv4(self.d_q_vault, use_complex_bind=False)
             self.q_norm_v = HeadRMSNorm(self.d_head)
             self.k_norm_v = HeadRMSNorm(self.d_head)
-            self.q_norm_dk = RoleHeadRMSNorm(self.n_dekker, self.d_c)
-            self.k_norm_dk = RoleHeadRMSNorm(self.n_dekker, self.d_c)
+            self.q_norm_chron = HeadRMSNorm(self.d_c)
+            self.k_norm_chron = HeadRMSNorm(self.d_c)
+            self.q_norm_nv = HeadRMSNorm(self.d_c)
+            self.k_norm_nv = HeadRMSNorm(self.d_c)
             self.chron_clock = TorqueEMAChronicleClock(d_gate=self.d_u_chron, lam_min=0.0001, lam_max=0.0006)
             self.clock = DeepFlooredRoleSplitClock(
                 d_model, self.n_nonvault, mode="linear", d_gate=d_gate, n_vault_override=0
             )
+            vf_disc = torch.zeros((1, self.n_nonvault, 1), dtype=torch.bool)
+            vf_disc[:, : self.clock.n_disc, :] = True
+            self.register_buffer("vf_disc_mask", vf_disc, persistent=False)
             inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.d_c, 2, dtype=torch.float32) / self.d_head))
             self.register_buffer("inv_freq", inv_freq, persistent=False)
             self.ssmax_logit = nn.Parameter(_inv_softplus(torch.full((self.n_vault,), 0.18)))
@@ -467,18 +478,22 @@ class KairosSoftmaxLayer(nn.Module):
             qkv_out = 2 * self.d_q_total + self.d_v_total + self.d_u_chron + self.d_gates_total
             self.qkv = nn.Linear(d_model, qkv_out, bias=False)
             with torch.no_grad():
-                # Calm small-std init on fused gate slices (b_sal, lin_gate, consult_gate)
                 nn.init.normal_(self.qkv.weight[-self.d_gates_total :], mean=0.0, std=0.02 / math.sqrt(d_model))
             self.v_q_shift = VaultShiftConv4(self.d_q_vault, use_complex_bind=True)
             self.v_k_shift = VaultShiftConv4(self.d_q_vault, use_complex_bind=True)
             self.q_norm_v = HeadRMSNorm(self.d_c_nope)
             self.k_norm_v = HeadRMSNorm(self.d_c_nope)
-            self.q_norm_dk = RoleHeadRMSNorm(self.n_dekker, self.d_c)
-            self.k_norm_dk = RoleHeadRMSNorm(self.n_dekker, self.d_c)
+            self.q_norm_chron = HeadRMSNorm(self.d_c)
+            self.k_norm_chron = HeadRMSNorm(self.d_c)
+            self.q_norm_nv = HeadRMSNorm(self.d_c)
+            self.k_norm_nv = HeadRMSNorm(self.d_c)
             self.chron_clock = TorqueEMAChronicleClock(d_gate=self.d_u_chron, lam_min=0.0001, lam_max=0.0006)
             self.clock = DeepFlooredRoleSplitClock(
                 d_model, self.n_nonvault, mode="linear", d_gate=d_gate, n_vault_override=0, external_proj=True
             )
+            vf_disc = torch.zeros((1, self.n_nonvault, 1), dtype=torch.bool)
+            vf_disc[:, : self.clock.n_disc, :] = True
+            self.register_buffer("vf_disc_mask", vf_disc, persistent=False)
             self.b_sal_bias = nn.Parameter(torch.zeros(self.n_vault))
             self.b_sal_gamma = nn.Parameter(torch.zeros(self.n_vault))
             self.consult_gate_bias = nn.Parameter(torch.full((n_heads,), 2.0))
@@ -548,26 +563,17 @@ class KairosSoftmaxLayer(nn.Module):
         vf_mask_bool: Optional[torch.Tensor],
         vf_mult: float,
     ) -> torch.Tensor:
-        """Apply Detached Discourse-Only Vault-Forcing (h=disc only, rulers untouched, zero 4x downward grad!)."""
-        n_nv = lam_nv.shape[0]
-        lam_b = lam_nv.view(1, n_nv, 1)
+        """Zero-cat Detached Discourse-Only Vault-Forcing (h=disc only, rulers untouched, zero 4x downward grad!)."""
+        lam_b = lam_nv.view(1, -1, 1)
         if not self.training or vf_mask_bool is None:
             return lam_b
-        n_disc = self.clock.n_disc
-        if n_disc <= 0:
-            return lam_b
-        B = vf_mask_bool.shape[0]
-        lam_disc = lam_b[:, :n_disc, :].expand(B, n_disc, 1)
-        lam_disc_eff = torch.where(vf_mask_bool, (lam_disc * vf_mult).detach(), lam_disc)
-        if n_disc < n_nv:
-            lam_rulers = lam_b[:, n_disc:, :].expand(B, n_nv - n_disc, 1)
-            return torch.cat([lam_disc_eff, lam_rulers], dim=1)
-        return lam_disc_eff
+        is_forced = vf_mask_bool & self.vf_disc_mask  # (B, n_nv, 1)
+        return torch.where(is_forced, (lam_b * vf_mult).detach(), lam_b)
 
     def _blend_v0(self, v_full: torch.Tensor, v_0: Optional[torch.Tensor]) -> torch.Tensor:
         if self.has_v0_residual and v_0 is not None and self.v_res_logit is not None:
-            alpha = torch.sigmoid(self.v_res_logit.float()).view(1, self.n_heads, 1, 1)
-            return ((1.0 - alpha) * v_full.float() + alpha * v_0.float()).to(v_full.dtype)
+            alpha = torch.sigmoid(self.v_res_logit.float()).to(v_full.dtype).view(1, self.n_heads, 1, 1)
+            return torch.lerp(v_full, v_0, alpha)
         return v_full
 
     def _prep_qkv(
@@ -799,41 +805,36 @@ class KairosSoftmaxLayer(nn.Module):
             vq = (vq.float() * ssmax[:, : self.n_pure_nope]).to(v_full.dtype)
             vk = vk.to(v_full.dtype)
 
-            # Single unified RoleHeadRMSNorm across [Chronicle, Non-Vault] Dekker heads
-            dk_q_raw = torch.cat([q_v_ctx[..., dq_n:], q_nv_raw], dim=-1).view(B, T, self.n_dekker, self.d_c).transpose(1, 2)
-            dk_k_raw = torch.cat([k_v_ctx[..., dq_n:], k_nv_raw], dim=-1).view(B, T, self.n_dekker, self.d_c).transpose(1, 2)
-            dk_qc = self.q_norm_dk(dk_q_raw)
-            dk_kc = self.k_norm_dk(dk_k_raw)
-
-            if self.n_chronicle > 0:
-                ch_q_scaled = (dk_qc[:, : self.n_chronicle].float() * ssmax[:, self.n_pure_nope :]).to(dk_qc.dtype)
-                dk_qc = torch.cat([ch_q_scaled, dk_qc[:, self.n_chronicle :]], dim=1)
-
             g_dk, clock_dk, lam_dk = self.clock(x_norm)
-            if self.training and vf_mask_bool is not None:
-                lam_nv_eff = self._apply_detached_discourse_vf(lam_dk[self.n_chronicle :], vf_mask_bool, vf_mult)
-                if self.n_chronicle > 0:
-                    lam_c = lam_dk[: self.n_chronicle].view(1, self.n_chronicle, 1).expand(B, self.n_chronicle, 1)
-                    lam_eff = torch.cat([lam_c, lam_nv_eff], dim=1)
-                else:
-                    lam_eff = lam_nv_eff
-            else:
-                lam_eff = lam_dk
+            # Zero redundant cats: pack Chronicle (Zero-RoPE) & Non-Vault (RoPE+Dekker) directly, ONE final cat!
+            ch_qc = self.q_norm_chron(q_v_ctx[..., dq_n:].view(B, T, self.n_chronicle, self.d_c).transpose(1, 2))
+            ch_kc = self.k_norm_chron(k_v_ctx[..., dq_n:].view(B, T, self.n_chronicle, self.d_c).transpose(1, 2))
+            ch_q, ch_k = pack_zero_rope_dekker_60_4(
+                ch_qc,
+                ch_kc,
+                clock_dk[:, : self.n_chronicle],
+                lam_dk[: self.n_chronicle],
+                ssmax[:, self.n_pure_nope :],
+                d_head=Dh,
+                out_dtype=v_full.dtype,
+            )
 
-            dk_q, dk_k, _ = dekker_60_4_qk_pack(
-                dk_qc,
-                dk_kc,
-                v_full[:, self.n_pure_nope :],
-                clock_dk,
-                lam_eff,
+            nv_qc = self.q_norm_nv(q_nv_raw.view(B, T, self.n_nonvault, self.d_c).transpose(1, 2))
+            nv_kc = self.k_norm_nv(k_nv_raw.view(B, T, self.n_nonvault, self.d_c).transpose(1, 2))
+            lam_nv_eff = self._apply_detached_discourse_vf(lam_dk[self.n_chronicle :], vf_mask_bool, vf_mult)
+            nv_q, nv_k, _ = dekker_60_4_qk_pack(
+                nv_qc,
+                nv_kc,
+                v_full[:, self.n_vault :],
+                clock_dk[:, self.n_chronicle :],
+                lam_nv_eff,
                 self.inv_freq,
                 vault_ssmax=None,
                 n_vault=0,
                 vault_mscale=False,
-                n_zero_rope=self.n_chronicle,
             )
-            q_full = torch.cat([vq, dk_q], dim=1).contiguous()
-            k_full = torch.cat([vk, dk_k], dim=1).contiguous()
+            q_full = torch.cat([vq, ch_q, nv_q], dim=1).contiguous()
+            k_full = torch.cat([vk, ch_k, nv_k], dim=1).contiguous()
             if diag is not None:
                 if self.n_chronicle > 0:
                     diag["g_chron_mean"] = g_dk[:, : self.n_chronicle].mean().detach()
@@ -869,34 +870,30 @@ class KairosSoftmaxLayer(nn.Module):
             vq = (vq.float() * ssmax[:, : self.n_pure_nope]).to(v_full.dtype)
             vk = vk.to(v_full.dtype)
 
-            dk_q_raw = torch.cat([q_v_ctx[..., dq_n:], q_nv_raw], dim=-1).view(B, T, self.n_dekker, self.d_c).transpose(1, 2)
-            dk_k_raw = torch.cat([k_v_ctx[..., dq_n:], k_nv_raw], dim=-1).view(B, T, self.n_dekker, self.d_c).transpose(1, 2)
-            dk_qc = self.q_norm_dk(dk_q_raw)
-            dk_kc = self.k_norm_dk(dk_k_raw)
-            ch_q_scaled = (dk_qc[:, : self.n_chronicle].float() * ssmax[:, self.n_pure_nope :]).to(dk_qc.dtype)
-            dk_qc = torch.cat([ch_q_scaled, dk_qc[:, self.n_chronicle :]], dim=1)
-
             g_ch, clock_ch, lam_ch, _ = self.chron_clock(u_chron)
-            g_nv, clock_nv, lam_nv = self.clock(x_norm)
-            clock_dk = torch.cat([clock_ch, clock_nv], dim=1)
-            lam_nv_eff = self._apply_detached_discourse_vf(lam_nv, vf_mask_bool, vf_mult)
-            lam_ch_b = lam_ch.view(1, 1, 1).expand(lam_nv_eff.shape[0], 1, 1)
-            lam_eff = torch.cat([lam_ch_b, lam_nv_eff], dim=1)
+            ch_qc = self.q_norm_chron(q_v_ctx[..., dq_n:].view(B, T, self.n_chronicle, self.d_c).transpose(1, 2))
+            ch_kc = self.k_norm_chron(k_v_ctx[..., dq_n:].view(B, T, self.n_chronicle, self.d_c).transpose(1, 2))
+            ch_q, ch_k = pack_zero_rope_dekker_60_4(
+                ch_qc, ch_kc, clock_ch, lam_ch, ssmax[:, self.n_pure_nope :], d_head=Dh, out_dtype=v_full.dtype
+            )
 
-            dk_q, dk_k, _ = dekker_60_4_qk_pack(
-                dk_qc,
-                dk_kc,
-                v_full[:, self.n_pure_nope :],
-                clock_dk,
-                lam_eff,
+            g_nv, clock_nv, lam_nv = self.clock(x_norm)
+            nv_qc = self.q_norm_nv(q_nv_raw.view(B, T, self.n_nonvault, self.d_c).transpose(1, 2))
+            nv_kc = self.k_norm_nv(k_nv_raw.view(B, T, self.n_nonvault, self.d_c).transpose(1, 2))
+            lam_nv_eff = self._apply_detached_discourse_vf(lam_nv, vf_mask_bool, vf_mult)
+            nv_q, nv_k, _ = dekker_60_4_qk_pack(
+                nv_qc,
+                nv_kc,
+                v_full[:, self.n_vault :],
+                clock_nv,
+                lam_nv_eff,
                 self.inv_freq,
                 vault_ssmax=None,
                 n_vault=0,
                 vault_mscale=False,
-                n_zero_rope=self.n_chronicle,
             )
-            q_full = torch.cat([vq, dk_q], dim=1).contiguous()
-            k_full = torch.cat([vk, dk_k], dim=1).contiguous()
+            q_full = torch.cat([vq, ch_q, nv_q], dim=1).contiguous()
+            k_full = torch.cat([vk, ch_k, nv_k], dim=1).contiguous()
             if diag is not None:
                 diag["g_chron_mean"] = g_ch.mean().detach()
                 diag["lam_chron_mean"] = lam_ch.mean().detach()
@@ -935,12 +932,11 @@ class KairosSoftmaxLayer(nn.Module):
             g_ch, clock_ch, lam_ch, nov_ch = self.chron_clock(u_chron)
             g_nv, clock_nv, lam_nv = self.clock(x_norm, ext_proj=nv_lin_raw)
 
-            # B3a Key-Folded Bounded Aji Salience b_n in (-4, +4) driven by x_n + causal Chronicle novelty
             b_sal = 4.0 * torch.tanh(
                 b_sal_raw.float().transpose(1, 2)
                 + self.b_sal_gamma.float().view(1, self.n_vault, 1) * nov_ch
                 + self.b_sal_bias.float().view(1, self.n_vault, 1)
-            )  # (B, n_vault, T)
+            )
 
             dq_n = self.d_q_nope
             vq_c = self.q_norm_v(q_v_ctx[..., :dq_n].view(B, T, self.n_pure_nope, self.d_c_nope).transpose(1, 2))
@@ -950,38 +946,35 @@ class KairosSoftmaxLayer(nn.Module):
                 vq_c, vk_c, b_sal[:, : self.n_pure_nope], ssmax[:, : self.n_pure_nope], d_head=Dh, out_dtype=v_full.dtype
             )
 
-            dk_q_raw = torch.cat([q_v_ctx[..., dq_n:], q_nv_raw], dim=-1).view(B, T, self.n_dekker, self.d_c).transpose(1, 2)
-            dk_k_raw = torch.cat([k_v_ctx[..., dq_n:], k_nv_raw], dim=-1).view(B, T, self.n_dekker, self.d_c).transpose(1, 2)
-            dk_qc = self.q_norm_dk(dk_q_raw)
-            dk_kc = self.k_norm_dk(dk_k_raw)
-            ch_q_scaled = (dk_qc[:, : self.n_chronicle].float() * ssmax[:, self.n_pure_nope :]).to(dk_qc.dtype)
-            dk_qc = torch.cat([ch_q_scaled, dk_qc[:, self.n_chronicle :]], dim=1)
-
-            clock_dk = torch.cat([clock_ch, clock_nv], dim=1)
-            lam_nv_eff = self._apply_detached_discourse_vf(lam_nv, vf_mask_bool, vf_mult)
-            lam_ch_b = lam_ch.view(1, 1, 1).expand(lam_nv_eff.shape[0], 1, 1)
-            lam_eff = torch.cat([lam_ch_b, lam_nv_eff], dim=1)
-            # Fold Chronicle key-salience directly into existing 60+4 k_tail (zero extra dims!)
-            dk_key_bias = torch.cat(
-                [b_sal[:, self.n_pure_nope :], torch.zeros((B, self.n_nonvault, T), device=b_sal.device, dtype=torch.float32)],
-                dim=1,
+            ch_qc = self.q_norm_chron(q_v_ctx[..., dq_n:].view(B, T, self.n_chronicle, self.d_c).transpose(1, 2))
+            ch_kc = self.k_norm_chron(k_v_ctx[..., dq_n:].view(B, T, self.n_chronicle, self.d_c).transpose(1, 2))
+            ch_q, ch_k = pack_zero_rope_dekker_60_4(
+                ch_qc,
+                ch_kc,
+                clock_ch,
+                lam_ch,
+                ssmax[:, self.n_pure_nope :],
+                d_head=Dh,
+                out_dtype=v_full.dtype,
+                key_bias_f32=b_sal[:, self.n_pure_nope :],
             )
 
-            dk_q, dk_k, _ = dekker_60_4_qk_pack(
-                dk_qc,
-                dk_kc,
-                v_full[:, self.n_pure_nope :],
-                clock_dk,
-                lam_eff,
+            nv_qc = self.q_norm_nv(q_nv_raw.view(B, T, self.n_nonvault, self.d_c).transpose(1, 2))
+            nv_kc = self.k_norm_nv(k_nv_raw.view(B, T, self.n_nonvault, self.d_c).transpose(1, 2))
+            lam_nv_eff = self._apply_detached_discourse_vf(lam_nv, vf_mask_bool, vf_mult)
+            nv_q, nv_k, _ = dekker_60_4_qk_pack(
+                nv_qc,
+                nv_kc,
+                v_full[:, self.n_vault :],
+                clock_nv,
+                lam_nv_eff,
                 self.inv_freq,
                 vault_ssmax=None,
                 n_vault=0,
                 vault_mscale=False,
-                n_zero_rope=self.n_chronicle,
-                key_bias_f32=dk_key_bias,
             )
-            q_full = torch.cat([vq, dk_q], dim=1).contiguous()
-            k_full = torch.cat([vk, dk_k], dim=1).contiguous()
+            q_full = torch.cat([vq, ch_q, nv_q], dim=1).contiguous()
+            k_full = torch.cat([vk, ch_k, nv_k], dim=1).contiguous()
             if diag is not None:
                 diag["g_chron_mean"] = g_ch.mean().detach()
                 diag["lam_chron_mean"] = lam_ch.mean().detach()
