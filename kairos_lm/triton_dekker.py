@@ -880,10 +880,10 @@ def _kairos_fused_qk_pack_bwd_op(
         dqw_nv = torch.zeros_like(qw_nv, dtype=torch.float32)
         dkw_nv = torch.zeros_like(kw_nv, dtype=torch.float32)
 
-        dclk = torch.zeros_like(c_c, dtype=torch.float32)
-        dlam = torch.zeros_like(l_c, dtype=torch.float32)
-        dssm = torch.zeros_like(s_c, dtype=torch.float32)
-        dbsal = torch.zeros_like(b_sal, dtype=torch.float32)
+        dclk = torch.zeros(c_c.shape, device=c_c.device, dtype=torch.float32)
+        dlam = torch.zeros(l_c.shape, device=l_c.device, dtype=torch.float32)
+        dssm = torch.zeros(s_c.shape, device=s_c.device, dtype=torch.float32)
+        dbsal = torch.zeros(b_sal.shape, device=b_sal.device, dtype=torch.float32)
 
         BLOCK_T = 32 if T >= 32 else triton.next_power_of_2(max(1, T))
         _kairos_fused_qk_pack_bwd_kernel[(B * n_heads, triton.cdiv(T, BLOCK_T))](
