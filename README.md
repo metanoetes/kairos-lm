@@ -3,7 +3,7 @@
 **Event-Clock (`Kairos`) Role-Split Hybrid Language Models — `3:1` FLA Gated DeltaNet + Deep-Floored Event-Clock Softmax**
 
 **Author:** Peter Wei (`peterwei.org`)  
-**Pre-Registration:** [`PREREG_P0.md`](PREREG_P0.md)  
+**Pre-Registrations & Results:** [`PREREG_P0.md`](PREREG_P0.md) · [`results/SUMMARY_P0.md`](results/SUMMARY_P0.md) · [`PREREG_P0_v02.md`](PREREG_P0_v02.md) · **[`results/SUMMARY_P0_v02.md`](results/SUMMARY_P0_v02.md)** (**4/4 `v0.2` gates PASS!**)  
 **Built From Verified 2026 Foundations:**
 - [`state-gated-rope`](https://github.com/metanoetes/state-gated-rope) (`v0.6.10`) — 1D Event-Clock Role-Split Q/K Attention, 14-bit Dekker tail, `D1a` calibrated counterfactuals, `D2a/D2b` shadow-vault audit
 - [`gauge-sequence-models`](https://github.com/metanoetes/gauge-sequence-models) (`v1.1.0`) — Unmodified FLA `Gated DeltaNet` + fused 3-level half-angle Triton $SO(3)\oplus 1$ moving-frame engine (`fp32` state hygiene)
