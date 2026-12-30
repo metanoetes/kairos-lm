@@ -3,14 +3,14 @@
   "parity": {
     "gqa_12x3_d64_linear_dconsult": {
       "fwd_rel": 1.0095012307779918e-06,
-      "max_grad_rel": 1.741662227065296e-05,
-      "max_grad_abs": 3.8331499752075615e-08,
+      "max_grad_rel": 1.786404140298288e-05,
+      "max_grad_abs": 3.931620540242875e-08,
       "worst_param": "blocks.0.mixer.clock.alpha"
     },
     "gqa_16x4_d64_cft_tdiff": {
       "fwd_rel": 9.295699928105024e-07,
-      "max_grad_rel": 1.4406892296549051e-05,
-      "max_grad_abs": 2.810640182815405e-07,
+      "max_grad_rel": 1.4415988876648988e-05,
+      "max_grad_abs": 2.8124148343522393e-07,
       "worst_param": "blocks.2.mixer.q_v_shift.weight"
     },
     "gqa_16x4_d128_linear_dconsult": {
@@ -22,24 +22,24 @@
   },
   "fp8_64k_audit": {
     "splitk_bf16_cos": 0.999996,
-    "fused_hybrid_124fp8_4bf16_cos": 0.999227,
-    "fused_vs_dequant_ref_cos": 0.999996,
+    "fused_hybrid_124fp8_4bf16_cos": 0.999238,
+    "fused_vs_dequant_ref_cos": 0.999993,
     "naive_all128_fp8_cos": 0.896995
   },
   "train_350m_T4096_muon": {
-    "kairos_v05_dconsult": {
-      "params": 350816140,
+    "kairos_v05_tdiff": {
+      "params": 350789274,
       "seq_len": 4096,
       "batch_size": 4,
-      "fwd_bwd_tok_per_sec": 123430.8,
-      "full_step_tok_per_sec": 93631.6,
-      "peak_vram_gb": 24.23,
+      "fwd_bwd_tok_per_sec": 124452.0,
+      "full_step_tok_per_sec": 99276.5,
+      "peak_vram_gb": 24.21,
       "muon_tensors": 144,
       "muon_buckets": 8,
-      "adam_tensors": 647,
+      "adam_tensors": 669,
       "loss_start_end": [
-        10.1996,
-        0.155
+        10.3231,
+        0.0473
       ],
       "max_logit_bound": 15.58,
       "serving_b32_64k": {
@@ -55,15 +55,15 @@
       "params": 350803164,
       "seq_len": 4096,
       "batch_size": 4,
-      "fwd_bwd_tok_per_sec": 133399.6,
-      "full_step_tok_per_sec": 103585.9,
+      "fwd_bwd_tok_per_sec": 134869.5,
+      "full_step_tok_per_sec": 108116.0,
       "peak_vram_gb": 25.01,
       "muon_tensors": 144,
       "muon_buckets": 4,
       "adam_tensors": 217,
       "loss_start_end": [
-        10.0851,
-        0.0386
+        10.1617,
+        0.0284
       ],
       "max_logit_bound": 16.14,
       "serving_b32_64k": {
@@ -78,12 +78,12 @@
   "decode_1p2b_64k_cudagraph": {
     "kairos_v05_b16_64k": {
       "arch": "kairos_v05",
-      "params": 1223825036,
+      "params": 1223771546,
       "batch_size": 16,
       "kv_len": 65536,
       "vault_fp8": false,
-      "ms_per_step": 18.121,
-      "tok_per_sec": 882.9,
+      "ms_per_step": 8.37,
+      "tok_per_sec": 1911.6,
       "peak_vram_gb": 14.49,
       "serving_theoretical_b32_64k": {
         "full_gqa_bf16_gb": 103.079,
@@ -100,8 +100,8 @@
       "batch_size": 16,
       "kv_len": 65536,
       "vault_fp8": false,
-      "ms_per_step": 22.007,
-      "tok_per_sec": 727.0,
+      "ms_per_step": 18.564,
+      "tok_per_sec": 861.9,
       "peak_vram_gb": 50.34,
       "serving_theoretical_b32_64k": {
         "full_bf16_gb": 103.079,
@@ -113,12 +113,12 @@
     },
     "kairos_v05_b32_64k": {
       "arch": "kairos_v05",
-      "params": 1223825036,
+      "params": 1223771546,
       "batch_size": 32,
       "kv_len": 65536,
       "vault_fp8": false,
-      "ms_per_step": 22.688,
-      "tok_per_sec": 1410.5,
+      "ms_per_step": 12.464,
+      "tok_per_sec": 2567.4,
       "peak_vram_gb": 26.64,
       "serving_theoretical_b32_64k": {
         "full_gqa_bf16_gb": 103.079,
@@ -131,13 +131,13 @@
     },
     "kairos_v05_fp8v_b16_64k": {
       "arch": "kairos_v05_fp8v",
-      "params": 1223825036,
+      "params": 1223771546,
       "batch_size": 16,
       "kv_len": 65536,
       "vault_fp8": true,
-      "ms_per_step": 20.632,
-      "tok_per_sec": 775.5,
-      "peak_vram_gb": 9.17,
+      "ms_per_step": 8.699,
+      "tok_per_sec": 1839.3,
+      "peak_vram_gb": 9.25,
       "serving_theoretical_b32_64k": {
         "full_gqa_bf16_gb": 103.079,
         "kairos_bf16_gb": 26.105,
@@ -149,13 +149,13 @@
     },
     "kairos_v05_fp8v_b32_64k": {
       "arch": "kairos_v05_fp8v",
-      "params": 1223825036,
+      "params": 1223771546,
       "batch_size": 32,
       "kv_len": 65536,
       "vault_fp8": true,
-      "ms_per_step": 26.824,
-      "tok_per_sec": 1193.0,
-      "peak_vram_gb": 16.01,
+      "ms_per_step": 12.816,
+      "tok_per_sec": 2496.9,
+      "peak_vram_gb": 16.18,
       "serving_theoretical_b32_64k": {
         "full_gqa_bf16_gb": 103.079,
         "kairos_bf16_gb": 26.105,
@@ -167,13 +167,13 @@
     },
     "kairos_v05_fp8v_b64_64k": {
       "arch": "kairos_v05_fp8v",
-      "params": 1223825036,
+      "params": 1223771546,
       "batch_size": 64,
       "kv_len": 65536,
       "vault_fp8": true,
-      "ms_per_step": 38.913,
-      "tok_per_sec": 1644.7,
-      "peak_vram_gb": 29.67,
+      "ms_per_step": 21.153,
+      "tok_per_sec": 3025.6,
+      "peak_vram_gb": 30.01,
       "serving_theoretical_b32_64k": {
         "full_gqa_bf16_gb": 103.079,
         "kairos_bf16_gb": 26.105,
@@ -184,8 +184,8 @@
       }
     }
   },
-  "decode_b16_64k_speedup_bf16": 1.21,
-  "decode_b16_64k_speedup_fp8v": 1.07,
-  "elapsed_s": 431.3,
-  "est_usd": 0.514
+  "decode_b16_64k_speedup_bf16": 2.22,
+  "decode_b16_64k_speedup_fp8v": 2.13,
+  "elapsed_s": 1006.8,
+  "est_usd": 1.1998
 }
