@@ -21,7 +21,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .quat_ops import gated_deltanet_recurrence
-from .triton_shift_b2 import triton_vault_shift_b2
 
 try:
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _fla_chunk_gdn
@@ -78,11 +77,15 @@ class VaultShiftConv4(nn.Module):
     TorchInductor fuses it cleanly with surrounding projections and RMSNorms.
     """
 
-    def __init__(self, channels: int, use_complex_bind: bool = False) -> None:
+    def __init__(
+        self, channels: int, use_complex_bind: bool = False, split_half_bind: bool = False, n_bind_groups: int = 1
+    ) -> None:
         super().__init__()
-        assert channels % 2 == 0, f"VaultShiftConv4 requires even channels, got {channels}"
+        assert channels % (2 * n_bind_groups) == 0, f"VaultShiftConv4 requires channels % {2 * n_bind_groups} == 0, got {channels}"
         self.channels = channels
         self.use_complex_bind = use_complex_bind
+        self.split_half_bind = bool(split_half_bind)
+        self.n_bind_groups = int(n_bind_groups)
         self.weight = nn.Parameter(torch.empty(4, channels))
         nn.init.normal_(self.weight, mean=0.0, std=0.02)
         self.bias = nn.Parameter(torch.zeros(channels))
@@ -92,14 +95,35 @@ class VaultShiftConv4(nn.Module):
             self.register_parameter("alpha_bind", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.use_complex_bind and self.alpha_bind is not None:
-            return triton_vault_shift_b2(x, self.weight, self.bias, self.alpha_bind)
         w = self.weight.to(x.dtype)
         b = self.bias.to(x.dtype)
         xp = F.pad(x, (0, 0, 3, 0))
+        x_cur = xp[:, 3:]
         h_prev = xp[:, 2:-1] * w[1] + xp[:, 1:-2] * w[2] + xp[:, :-3] * w[3]
-        h = xp[:, 3:] * w[0] + h_prev + b
-        return x + F.silu(h)
+        h = x_cur * w[0] + h_prev + b
+        out = x_cur + F.silu(h)
+        if self.use_complex_bind and self.alpha_bind is not None:
+            if self.split_half_bind:
+                # 100% head-local 4-wide (2+2) complex binding (gcd(64,60)=4 -> never crosses head/role boundaries; bf16 main path!)
+                B, T, C = x_cur.shape
+                a, bb = x_cur.view(B, T, -1, 2, 2).unbind(dim=3)
+                c, dd = h_prev.view(B, T, -1, 2, 2).unbind(dim=3)
+                re = a * c - bb * dd
+                im = a * dd + bb * c
+                inv_r = torch.rsqrt(re.float().square() + im.float().square() + 1e-6).to(x.dtype)
+                conj = torch.cat([re * inv_r, im * inv_r], dim=-1).reshape(B, T, C)
+                out = out + self.alpha_bind.to(x.dtype) * conj
+            else:
+                xf = x_cur.float()
+                hf = h_prev.float()
+                a, bb = xf[..., 0::2], xf[..., 1::2]
+                c, dd = hf[..., 0::2], hf[..., 1::2]
+                re = a * c - bb * dd
+                im = a * dd + bb * c
+                inv_r = torch.rsqrt(re * re + im * im + 1e-6)
+                conj = torch.stack([re * inv_r, im * inv_r], dim=-1).flatten(-2)
+                out = out + (self.alpha_bind.float() * conj).to(x.dtype)
+        return out
 
 
 class TorqueEMAChronicleClock(nn.Module):

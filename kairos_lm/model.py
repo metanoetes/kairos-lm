@@ -492,7 +492,9 @@ class KairosSoftmaxLayer(nn.Module):
             self.d_q_nv = self.n_nonvault * self.d_c
             self.d_q_total = self.d_q_vault + self.d_q_nv
             self.qkv = nn.Linear(d_model, 2 * self.d_q_total + n_heads * self.d_head + self.d_u_chron, bias=False)
-            self.qk_v_shift = VaultShiftConv4(2 * self.d_q_vault, use_complex_bind=True)
+            self.qk_v_shift = VaultShiftConv4(
+                2 * self.d_q_vault, use_complex_bind=True, split_half_bind=True, n_bind_groups=2
+            )
             self.q_norm_v = HeadRMSNorm(self.d_head)
             self.k_norm_v = HeadRMSNorm(self.d_head)
             self.q_norm_chron = HeadRMSNorm(self.d_c)
