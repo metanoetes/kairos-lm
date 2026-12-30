@@ -143,16 +143,16 @@ def train_and_audit_v05_124m_arm(
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
-    # Read-only shard mounts (identical to Phase-0 Truth-Serum!)
-    train_mm = np.memmap("/cache/fineweb_train.bin", dtype=np.uint16, mode="r")
-    val_mm = np.memmap("/cache/fineweb_val.bin", dtype=np.uint16, mode="r")
-    code_mm = np.memmap("/cache/python_code_val.bin", dtype=np.uint16, mode="r")
-    py_train_path = Path("/cache/python_code_train.bin")
-    py_train_mm = np.memmap(str(py_train_path), dtype=np.uint16, mode="r") if (python_mix_frac > 0.0 and py_train_path.exists()) else None
-    if python_mix_frac > 0.0 and py_train_mm is None:
-        raise FileNotFoundError("Missing /cache/python_code_train.bin for python_mix_frac > 0")
-    docs16k = np.load("/cache/docs16k_n64.npy")
-    cues = json.loads(Path("/cache/bpe_cues.json").read_text())
+    # Read-only shard mounts (exact same paths as modal_p0_124m.py!)
+    data_vol.reload()
+    out_vol.reload()
+    cache_dir = Path("/cache/fineweb_edu_gpt2")
+    train_mm = np.memmap(cache_dir / "train_505M.bin", dtype=np.uint16, mode="r")
+    val_mm = np.memmap(cache_dir / "val_5M.bin", dtype=np.uint16, mode="r")
+    code_mm = np.memmap(cache_dir / "val_python_structured_2M.bin", dtype=np.uint16, mode="r")
+    py_train_mm = np.memmap(cache_dir / "train_python_85M_preflight.bin", dtype=np.uint16, mode="r") if python_mix_frac > 0.0 else None
+    docs16k = np.load(cache_dir / "val_single_doc_16k_n64.npy")
+    cues = json.loads((cache_dir / "cues_meta.json").read_text())
 
     spec = V05_124M_ARMS[arm]
     cfg = preset_v05_config(
