@@ -216,6 +216,10 @@ def _bench_1p2b_cudagraph_decode(
                 lcache[kname].normal_(0.0, 0.02)
         if "k_vault_tail" in lcache:
             lcache["k_vault_tail"].normal_(0.0, 0.02)
+            lcache["k_vault_fp8"].view(torch.uint8).random_(0, 64)
+            lcache["v_vault_fp8"].view(torch.uint8).random_(0, 64)
+            lcache["k_vault_scale"].fill_(0.05)
+            lcache["v_vault_scale"].fill_(0.05)
         if "chron_raw_clock" in lcache:
             lcache["chron_raw_clock"].fill_(kv_len * 0.35)
         if "nv_clock" in lcache:
@@ -301,7 +305,7 @@ def _audit_64k_hybrid_fp8_vault() -> Dict[str, float]:
     q_c = torch.randn(B, Hq, 1, d_c, device="cuda", dtype=torch.bfloat16)
     r_q = torch.tensor([0.0, 0.0, 0.05, 0.25], device="cuda").view(1, Hq, 1)
     zk_last = zk[:, :, -1:].expand(B, Hq, 1)
-    qs = (r_q * s_bf16).to(torch.bfloat16)
+    qs = (r_q * s_bf16).to(torch.bfloat16).expand(B, Hq, 1)
     rz = (qs.float() / s_bf16) * zk_last
     q0 = (-rz).to(torch.bfloat16)
     q2 = ((-rz) - q0.float()).to(torch.bfloat16)
