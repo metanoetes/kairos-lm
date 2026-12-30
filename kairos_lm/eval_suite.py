@@ -441,7 +441,7 @@ def evaluate_d2_shadow_vault_and_mask2k(
     layer_n_chronicle: List[int] = []
     for lid in sm_layer_ids:
         mx = model.blocks[lid].mixer
-        if mx.mode in ("kairos_dekker", "kairos_v02", "kairos_v03", "kairos_v03_early"):
+        if mx.mode.startswith("kairos_"):
             layer_n_vault.append(int(mx.n_vault))
             layer_n_pure_nope.append(int(getattr(mx, "n_pure_nope", 0)))
             layer_n_chronicle.append(int(getattr(mx, "n_chronicle", 0)))
@@ -462,7 +462,16 @@ def evaluate_d2_shadow_vault_and_mask2k(
             chron_mask[si, np_i : np_i + layer_n_chronicle[si]] = True
     nonvault_mask = ~vault_mask
 
-    cond_names = ("intact_native", "intact_exact", "truncate_2k", "mask_all_heads", "mask_vault_only", "mask_nonvault_only")
+    swa_window = int(mask_bundle["local_len"]) + int(mask_bundle["target_len"])
+    cond_names = (
+        "intact_native",
+        "intact_exact",
+        "truncate_2k",
+        "mask_all_heads",
+        "mask_vault_only",
+        "mask_nonvault_only",
+        "true_swa_nonvault",
+    )
     cond_losses: Dict[str, np.ndarray] = {c: np.zeros((n_docs, target_len), dtype=np.float64) for c in cond_names}
     pos_tail = torch.arange(target_start, seq_len, device=device, dtype=torch.long)
     pos_tail_trunc = torch.arange(target_start - local_start, seq_len - local_start, device=device, dtype=torch.long)
@@ -485,9 +494,9 @@ def evaluate_d2_shadow_vault_and_mask2k(
             lg_tr, _, _ = model(x_tr, logits_positions=pos_tail_trunc)
             cond_losses["truncate_2k"][d] = F.cross_entropy(lg_tr.float().squeeze(0), y_tail, reduction="none").cpu().numpy()
 
-            for amode in ("intact_exact", "mask_all_heads", "mask_vault_only", "mask_nonvault_only"):
+            for amode in ("intact_exact", "mask_all_heads", "mask_vault_only", "mask_nonvault_only", "true_swa_nonvault"):
                 lg_a, st_list = model.forward_with_softmax_audit(
-                    x, pos_tail, local_start=local_start, target_start=target_start, audit_mode=amode
+                    x, pos_tail, local_start=local_start, target_start=target_start, audit_mode=amode, swa_window=swa_window
                 )
                 cond_losses[amode][d] = F.cross_entropy(lg_a.float().squeeze(0), y_tail, reduction="none").cpu().numpy()
                 if amode == "intact_exact" and st_list:

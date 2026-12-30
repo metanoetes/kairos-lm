@@ -160,6 +160,126 @@ def run_p0_smoke_h100() -> Dict[str, Any]:
     image=gpu_image,
     gpu="H100",
     volumes={"/cache": data_vol, "/vol": out_vol},
+    timeout=1800,
+)
+def run_v04_smoke_and_reaudit() -> Dict[str, Any]:
+    """H100 `$0.40` pre-flight: compiled speed on v0.3.1/v0.4 arms + saved v0.3 true-SWA & YaRN(apply_mscale=False) re-audit."""
+    import tiktoken
+    from kairos_lm.eval_suite import (
+        build_clean_counterfactual_suite,
+        build_prefix_utilization_masks,
+        eval_single_doc_16k,
+        evaluate_bpe_fewshot_unadapted_kv,
+        evaluate_d1a_calibrated,
+        evaluate_d2_shadow_vault_and_mask2k,
+    )
+    from kairos_lm.model import KairosLM, default_config, is_no_decay_or_fp32_param
+
+    torch.set_float32_matmul_precision("high")
+    t0 = time.time()
+    data_vol.reload()
+    out_vol.reload()
+
+    # 1. Compiled bf16 throughput benchmark across RoPE+SSMax + all 4 v0.3.1 / v0.4 arms
+    bench_arms = ("softmax_rope_gated_ssmax", "kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv_vres")
+    bench: Dict[str, Any] = {}
+    for arm in bench_arms:
+        cfg = default_config(arm)
+        m = KairosLM(cfg).cuda()
+        cm = torch.compile(m)
+        row: Dict[str, Any] = {
+            "params": m.count_parameters(),
+            "d_ff_per_layer": list(cfg.d_ff_per_layer),
+            "serving_state_b32_64k": m.kv_and_state_bytes(batch_size=32, seq_len=65536, kv_dtype_bytes=2),
+        }
+        for T_b, bs_b in [(1024, 32), (4096, 8), (16384, 2)]:
+            torch.cuda.reset_peak_memory_stats()
+            tps = benchmark_throughput(cm, seq_len=T_b, batch_size=bs_b, device="cuda")
+            vram = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 2)
+            row[f"T{T_b}_tok_s"] = tps
+            row[f"T{T_b}_vram_gb"] = vram
+            print(f"  124M {arm:26s} | T={T_b:5d} (B={bs_b:2d}) | {tps:10,.1f} tok/s | {vram:5.2f} GB", flush=True)
+        bench[arm] = row
+        del cm, m
+        torch.cuda.empty_cache()
+
+    # 2. Re-audit saved v0.3 checkpoints: (a) true_swa_nonvault on kairos_v03_softmax, (b) Peng YaRN(apply_mscale=False) on RoPE+SSMax
+    cache_dir = Path("/cache/fineweb_edu_gpt2")
+    val_mm = np.memmap(cache_dir / "val_5M.bin", dtype=np.uint16, mode="r")
+    docs16k = np.load(cache_dir / "val_single_doc_16k_n64.npy")
+    cues = json.loads((cache_dir / "cues_meta.json").read_text())
+    enc = tiktoken.get_encoding("gpt2")
+    mask_bundle = build_prefix_utilization_masks(docs16k, target_len=1024, local_len=1024)
+    cf_suite = build_clean_counterfactual_suite(docs16k, enc, horizons=(1024, 2048, 4096, 8192, 16384), n_pairs=128)
+    ckpt_dir = Path("/vol/kairos_p0_124m/checkpoints")
+
+    def _load_ckpt(arm_name: str, ckpt_steps: int) -> Any:
+        p = ckpt_dir / f"{arm_name}_py15_{ckpt_steps}steps_s0.pt"
+        obj = torch.load(p, map_location="cpu", weights_only=False)
+        m = KairosLM(default_config(arm_name))
+        m.load_state_dict(obj["state_dict"], strict=True)
+        m = m.to(device="cuda", dtype=torch.bfloat16).eval()
+        for n, param in m.named_parameters():
+            if is_no_decay_or_fp32_param(n, param):
+                param.data = param.data.float()
+        return m
+
+    reaudit: Dict[str, Any] = {}
+    # (a) True token-wise SWA(W=2048) on saved kairos_v03_softmax@7630
+    if (ckpt_dir / "kairos_v03_softmax_py15_7630steps_s0.pt").exists():
+        m_v03 = _load_ckpt("kairos_v03_softmax", 7630)
+        d2_v03 = evaluate_d2_shadow_vault_and_mask2k(m_v03, docs16k, mask_bundle, device="cuda")
+        all_d = d2_v03["d2b_losses"]["all_target"]["paired_deltas"]
+        print(
+            f"  [REAUDIT kairos_v03_softmax@7630] tr2k-16k={all_d['truncate_2k_minus_intact']['mean']:+.5f} | "
+            f"blockRing2k={all_d['mask_nonvault_only_minus_intact']['mean']:+.5f} | "
+            f"TRUE_SWA_2048={all_d['true_swa_nonvault_minus_intact']['mean']:+.5f} (t={all_d['true_swa_nonvault_minus_intact']['t']})",
+            flush=True,
+        )
+        reaudit["kairos_v03_softmax_7630_true_swa"] = d2_v03
+        del m_v03
+        torch.cuda.empty_cache()
+
+    # (b) Peng Eq.18 YaRN(apply_mscale=False) on saved softmax_rope_gated_ssmax@7630 & @8200
+    for stp in (7630, 8200):
+        if (ckpt_dir / f"softmax_rope_gated_ssmax_py15_{stp}steps_s0.pt").exists():
+            m_rp = _load_ckpt("softmax_rope_gated_ssmax", stp)
+            m_rp.set_vault_mscale(True, orig_max_len=1024, yarn_apply_mscale=False)
+            doc16k_yn = eval_single_doc_16k(m_rp, docs16k, device="cuda")
+            d2_yn = evaluate_d2_shadow_vault_and_mask2k(m_rp, docs16k, mask_bundle, device="cuda")
+            d1a_yn = evaluate_d1a_calibrated(m_rp, docs16k, cf_suite, device="cuda")
+            kv_yn = evaluate_bpe_fewshot_unadapted_kv(m_rp, val_mm, cues, (4096, 8192, 16384), 16, 128, 3, "cuda")
+            tr2k_m = d2_yn["d2b_losses"]["all_target"]["paired_deltas"]["truncate_2k_minus_intact"]["mean"]
+            print(
+                f"  [REAUDIT RoPE+SSMax@{stp} YaRN(mscale=False)] 16kQ4={doc16k_yn['quarter_means_nats'][3]:.4f} "
+                f"(Q1..4={doc16k_yn['quarter_means_nats']}) | tr2k-16k={tr2k_m:+.4f} | "
+                f"D1a16k(rawB={d1a_yn['T16384']['raw_both_way_acc']:.3f}, calN={d1a_yn['T16384']['cal_neutral']['both_way_acc']:.3f}, dCF={d1a_yn['T16384']['delta_cf_doc_clustered']['mean']:+.2f}) | "
+                f"KV16k={kv_yn['T16384_overwritten_acc']:.3f} (stale={kv_yn['T16384_overwritten_stale_err']:.3f}, unt={kv_yn['T16384_untouched_acc']:.3f})",
+                flush=True,
+            )
+            reaudit[f"rope_ssmax_{stp}_yarn_nomscale"] = {
+                "doc16k": doc16k_yn,
+                "d2": d2_yn,
+                "d1a": d1a_yn,
+                "kv": kv_yn,
+            }
+            del m_rp
+            torch.cuda.empty_cache()
+
+    el = round(time.time() - t0, 1)
+    return {
+        "gpu": torch.cuda.get_device_name(0),
+        "bench_124m": bench,
+        "reaudit": reaudit,
+        "elapsed_s": el,
+        "est_usd": round(el * H100_RATE_PER_SEC, 4),
+    }
+
+
+@app.function(
+    image=gpu_image,
+    gpu="H100",
+    volumes={"/cache": data_vol, "/vol": out_vol},
     timeout=7200,
 )
 def train_and_audit_p0_arm(
@@ -360,12 +480,20 @@ def train_and_audit_p0_arm(
     d1a_raw = evaluate_d1a_calibrated(model, docs16k, cf_suite, device="cuda")
     fs_kv_raw = evaluate_bpe_fewshot_unadapted_kv(model, val_mm, cues, (1024, 4096, 8192, 16384), 16, 128, 3, "cuda")
 
-    model.set_vault_mscale(True, orig_max_len=1024)
-    doc16k_vm = eval_single_doc_16k(model, docs16k, device="cuda")
-    d2_vm = evaluate_d2_shadow_vault_and_mask2k(model, docs16k, mask_bundle, device="cuda")
-    d1a_vm = evaluate_d1a_calibrated(model, docs16k, cf_suite, device="cuda")
-    fs_kv_vm = evaluate_bpe_fewshot_unadapted_kv(model, val_mm, cues, (4096, 8192, 16384), 16, 128, 3, "cuda")
-    model.set_vault_mscale(False, orig_max_len=1024)
+    skip_vm = arm in ("kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv_vres")
+    if skip_vm:
+        doc16k_vm = doc16k_raw
+        d2_vm = d2_raw
+        d1a_vm = d1a_raw
+        fs_kv_vm = fs_kv_raw
+    else:
+        yarn_ms = not (arm == "softmax_rope_gated_ssmax")
+        model.set_vault_mscale(True, orig_max_len=1024, yarn_apply_mscale=yarn_ms)
+        doc16k_vm = eval_single_doc_16k(model, docs16k, device="cuda")
+        d2_vm = evaluate_d2_shadow_vault_and_mask2k(model, docs16k, mask_bundle, device="cuda")
+        d1a_vm = evaluate_d1a_calibrated(model, docs16k, cf_suite, device="cuda")
+        fs_kv_vm = evaluate_bpe_fewshot_unadapted_kv(model, val_mm, cues, (4096, 8192, 16384), 16, 128, 3, "cuda")
+        model.set_vault_mscale(False, orig_max_len=1024, yarn_apply_mscale=True)
 
     # 12-Layer X-Ray on mixed FW + Python batch
     rng_x = np.random.default_rng(777)
@@ -449,22 +577,25 @@ def train_and_audit_p0_arm(
     out_vol.commit()
 
     nv_dm = d2_raw["d2a_mass"]["buckets"]["all_target"]["nonvault_mean_dist_mass"]
+    nv_maxh = d2_raw["d2a_mass"]["buckets"]["all_target"]["nonvault_max_head_dist_mass"]
     tr2k_all = d2_raw["d2b_losses"]["all_target"]["paired_deltas"]["truncate_2k_minus_intact"]["mean"]
     ring_all = d2_raw["d2b_losses"]["all_target"]["paired_deltas"]["mask_nonvault_only_minus_intact"]["mean"]
+    swa_all = d2_raw["d2b_losses"]["all_target"]["paired_deltas"]["true_swa_nonvault_minus_intact"]["mean"]
     cf16_raw = d1a_raw["T16384"]["cal_neutral"]["both_way_acc"]
     cf16_vm = d1a_vm["T16384"]["cal_neutral"]["both_way_acc"]
     raw_both16 = d1a_raw["T16384"]["raw_both_way_acc"]
     dcf16 = d1a_raw["T16384"]["delta_cf_doc_clustered"]["mean"]
     kv16_raw = fs_kv_raw["T16384_overwritten_acc"]
     kv16_stale = fs_kv_raw["T16384_overwritten_stale_err"]
-    kv16_vm = fs_kv_vm["T16384_overwritten_acc"]
+    kv16_unt = fs_kv_raw["T16384_untouched_acc"]
     print(
-        f"=== DONE {arm}@{steps} ({total_sec:.0f}s, ~${out['est_usd']:.2f}) | FW5M={fw5m['nll_nats']:.4f} | WT103={wt['ppl']} | "
-        f"LAM={lam['acc']:.4f}/{lam['ppl']} | Py={py_res['code_all_nll']:.4f} (ind12={py_res['code_first_tok_indent12_nll']:.4f}) | "
+        f"=== DONE {arm}@{steps} ({total_sec:.0f}s, ~${out['est_usd']:.2f}) | tok/s={tps_1k/1e3:.1f}k/{tps_4k/1e3:.1f}k | "
+        f"FW5M={fw5m['nll_nats']:.4f} | WT103={wt['ppl']} | LAM={lam['acc']:.4f}/{lam['ppl']} | "
+        f"Py={py_res['code_all_nll']:.4f} (ind12={py_res['code_first_tok_indent12_nll']:.4f}) | "
         f"16kQ4={doc16k_raw['quarter_means_nats'][3]}/{doc16k_vm['quarter_means_nats'][3]} | "
-        f"nvDistMass={nv_dm:.4f} | tr2k-16k={tr2k_all:+.4f} | ring2k-16k={ring_all:+.5f} | "
-        f"D1a16k(cal={cf16_raw:.3f}/{cf16_vm:.3f}, rawBoth={raw_both16:.3f}, dCF={dcf16:+.2f}) | "
-        f"KV16k={kv16_raw:.3f}(stale={kv16_stale:.3f})/{kv16_vm:.3f} ===",
+        f"nvDM={nv_dm:.4f}(max={nv_maxh:.4f}) | tr2k={tr2k_all:+.4f} | ring={ring_all:+.5f} | trueSWA={swa_all:+.5f} | "
+        f"D1a16k(rawB={raw_both16:.3f}, calN={cf16_raw:.3f}/{cf16_vm:.3f}, dCF={dcf16:+.2f}) | "
+        f"KV16k={kv16_raw:.3f}(st={kv16_stale:.3f}, unt={kv16_unt:.3f}) ===",
         flush=True,
     )
     return out
@@ -489,6 +620,13 @@ def main(
         smoke_path = Path(_REPO_DIR) / "results/p0_124m_smoke_h100.json"
         smoke_path.write_text(json.dumps(res, indent=2))
         print(f"Saved H100 smoke report -> {smoke_path} (est ${res['est_usd']:.3f})")
+        return
+
+    if mode == "smoke_v04":
+        res = run_v04_smoke_and_reaudit.remote()
+        smoke_path = Path(_REPO_DIR) / "results/p0_v04_smoke_and_reaudit.json"
+        smoke_path.write_text(json.dumps(res, indent=2))
+        print(f"Saved H100 v0.4 smoke + re-audit report -> {smoke_path} (est ${res['est_usd']:.3f})")
         return
 
     raw_specs = [a.strip() for a in arms.split(",") if a.strip()] if arms.strip() else list(VALID_ARMS)
