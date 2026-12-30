@@ -13,6 +13,7 @@ from kairos_lm.clock_ops import (
     DeepFlooredRoleSplitClock,
     apply_standard_rope_yarn,
     chunked_ema_prev_scan,
+    dekker_60_4_gqa_shared_k_pack,
     dekker_60_4_qk_pack,
 )
 from kairos_lm.eval_suite import (
@@ -23,7 +24,7 @@ from kairos_lm.eval_suite import (
     evaluate_d2_shadow_vault_and_mask2k,
     stratify_code_losses_numpy,
 )
-from kairos_lm.model import VALID_ARMS, KairosConfig, KairosLM, default_config
+from kairos_lm.model import VALID_ARMS, KairosConfig, KairosLM, default_config, is_no_decay_or_fp32_param
 
 
 def _tiny_cfg(arm: str) -> KairosConfig:
@@ -35,27 +36,48 @@ def _tiny_cfg(arm: str) -> KairosConfig:
         n_layers=4,
         d_ff_per_layer=(256,) * 4,
         d_gate=16,
+        vault_forcing_prob=0.30 if "v03" in arm else 0.0,
+        vault_forcing_mult=4.0,
     )
 
 
 def test_124m_wgmma_alignment_and_param_parity() -> None:
     counts = {}
+    cfgs = {}
     for arm in VALID_ARMS:
         cfg = default_config(arm)
+        cfgs[arm] = cfg
         assert cfg.d_model % 16 == 0
         assert (cfg.d_model // cfg.n_heads) % 16 == 0
         assert all(d % 16 == 0 for d in cfg.d_ff_per_layer)
         m = KairosLM(cfg)
         counts[arm] = m.count_parameters()
+        # Strict WGMMA % 16 == 0 on ALL QKV / O / MLP Linear GEMMs in every v0.3 arm
+        if "v03" in arm or arm == "softmax_rope_gated_ssmax":
+            for blk in m.blocks:
+                for proj_name in ("qkv", "o_proj"):
+                    lin = getattr(blk.mixer, proj_name)
+                    assert lin.in_features % 16 == 0 and lin.out_features % 16 == 0, (
+                        f"{arm}.{proj_name}: ({lin.in_features}, {lin.out_features}) violates % 16 == 0"
+                    )
+                assert blk.mlp.w_gate_up.out_features % 16 == 0
+                assert blk.mlp.w_down.in_features % 16 == 0
+
     ref = counts["hybrid3to1_gdn_nope_gated"]
     for arm, n in counts.items():
         rel_diff = abs(n - ref) / float(ref)
         assert rel_diff <= 0.0002, f"{arm}: {n:,} vs ref {ref:,} (rel={rel_diff:.6f} > 0.0002)"
-    # Verify 4x KV reduction on 3:1 hybrid arms vs 100% softmax at B=32, T=64k
-    sm_mem = KairosLM(default_config("kairos_softmax_deepfloor")).kv_and_state_bytes(32, 65536, 2)
-    hyb_mem = KairosLM(default_config("kairos_hybrid3to1")).kv_and_state_bytes(32, 65536, 2)
+    # Verify hybrid v0.3 lin_gate refunds >= +256 total d_ff to SwiGLU vs v0.2 EMA hybrid
+    assert sum(cfgs["kairos_v03_hybrid3to1"].d_ff_per_layer) >= sum(cfgs["kairos_v02_hybrid3to1"].d_ff_per_layer) + 256
+    # Verify 4x KV reduction on 3:1 hybrid AND 4.29x lossless W=2048 ring eviction on kairos_v03_softmax
+    sm_mem = KairosLM(cfgs["kairos_softmax_deepfloor"]).kv_and_state_bytes(32, 65536, 2)
+    hyb_mem = KairosLM(cfgs["kairos_hybrid3to1"]).kv_and_state_bytes(32, 65536, 2)
+    v03_sm_mem = KairosLM(cfgs["kairos_v03_softmax"]).kv_and_state_bytes(32, 65536, 2)
+    v03_hyb_mem = KairosLM(cfgs["kairos_v03_hybrid3to1"]).kv_and_state_bytes(32, 65536, 2)
     assert hyb_mem["kv_gb"] == pytest.approx(sm_mem["kv_gb"] / 4.0, rel=1e-4)
     assert hyb_mem["total_gb"] < sm_mem["total_gb"] * 0.30
+    assert v03_sm_mem["ring2048_total_gb"] < 19.0, f"Expected < 19 GB ring2048 KV, got {v03_sm_mem}"
+    assert v03_hyb_mem["ring2048_total_gb"] < 6.0, f"Expected < 6 GB ring2048 hybrid state, got {v03_hyb_mem}"
 
 
 @pytest.mark.parametrize("arm", VALID_ARMS)
@@ -316,4 +338,120 @@ def test_kairos_v02_pure_nope_vault_and_nonvault_floor() -> None:
     assert diag is not None
     assert float(diag["g_nonvault_min"].item()) >= 0.15 - 1e-6
     assert float(diag["lam_nonvault_min"].item()) >= 0.004 - 1e-6
+
+
+def test_yarn_peng_eq18_log_frequency_ramp() -> None:
+    """Verify exact Peng et al. (2023) Eq. 18 log-frequency dimension ramp (NOT linear-in-rotations)."""
+    d_rot = 64
+    orig_max_len = 1024
+    T = 16384  # scale = 16
+    rope_base = 10000.0
+    inv_freq = 1.0 / (rope_base ** (torch.arange(0, d_rot, 2, dtype=torch.float32) / d_rot))
+    # Unit-basis vector [1, 0, 1, 0, ...] lets us read out exact rotation angle at pos=1 via atan2(y1, y0)!
+    q = torch.zeros(1, 1, T, d_rot)
+    q[:, :, :, 0::2] = 1.0
+    k = q.clone()
+    q_yn, _ = apply_standard_rope_yarn(
+        q, k, inv_freq, use_yarn=True, orig_max_len=orig_max_len, rope_base=rope_base, apply_mscale=False
+    )
+    y0 = q_yn[0, 0, 1, 0::2]
+    y1 = q_yn[0, 0, 1, 1::2]
+    eff_freq = torch.atan2(y1, y0)
+    # Pair i=10: low=5.6558, high=17.6970 -> keep_frac = 1 - (10-low)/(high-low) = 0.6392
+    # eff_freq[10] / inv_freq[10] = 0.6392 + 0.3608 / 16 = 0.66175 (bugged linear-in-rotations gave ~0.309!)
+    ratio_10 = float((eff_freq[10] / inv_freq[10]).item())
+    assert ratio_10 == pytest.approx(0.66175, rel=2e-3), f"Expected Peng Eq.18 ratio ~0.6618 at i=10, got {ratio_10}"
+    assert float((eff_freq[4] / inv_freq[4]).item()) == pytest.approx(1.0, rel=1e-4)
+    assert float((eff_freq[20] / inv_freq[20]).item()) == pytest.approx(1.0 / 16.0, rel=1e-3)
+
+
+def test_kairos_v03_architecture_invariants() -> None:
+    """Verify v0.3 L0-L1 0-vaults, L2+ 2-NoPE+1-ZeroRoPE-Chronicle, ShortConv1d, Vault-Forcing, & optimizer hygiene."""
+    cfg_sm = default_config("kairos_v03_softmax")
+    m_sm = KairosLM(cfg_sm)
+    assert m_sm.blocks[0].mixer.n_vault == 0 and m_sm.blocks[0].mixer.qkv.out_features == 2208
+    assert m_sm.blocks[1].mixer.n_vault == 0 and m_sm.blocks[1].mixer.qkv.out_features == 2208
+    assert m_sm.blocks[2].mixer.n_vault == 3 and m_sm.blocks[2].mixer.n_pure_nope == 2
+    assert m_sm.blocks[2].mixer.n_chronicle == 1 and m_sm.blocks[2].mixer.qkv.out_features == 2224
+
+    layer = m_sm.blocks[2].mixer.eval()
+    with torch.no_grad():
+        layer.ssmax_logit.fill_(-50.0)
+        layer.ssmax_log_tau.fill_(0.0)
+        layer.clock.eps_logit.fill_(-100.0)
+        layer.clock.spiral_eta.fill_(-100.0)
+        layer.clock.lin_gate.bias.fill_(-100.0)
+    x_const = torch.randn(1, 1, cfg_sm.d_model).expand(1, 32, cfg_sm.d_model).contiguous()
+    with torch.no_grad():
+        q, k, _, diag = layer._prep_qkv(x_const, return_diagnostics=True)
+    # After ShortConv1d(k=4) warmup (t >= 4), constant x gives identical Pure-NoPE Q/K (h=0,1)
+    assert float((q[:, :2, 5] - q[:, :2, 31]).abs().max().item()) < 1e-5
+    assert float((k[:, :2, 5] - k[:, :2, 31]).abs().max().item()) < 1e-5
+    # Chronicle head h=2: content channels 0:60 have ZERO rotary phase, while Dekker tail carries lam >= 0.0002
+    assert float((q[:, 2, 5, :60] - q[:, 2, 31, :60]).abs().max().item()) < 1e-5
+    assert float((k[:, 2, 5, :60] - k[:, 2, 31, :60]).abs().max().item()) < 1e-5
+    assert diag is not None
+    assert float(diag["lam_chron_mean"].item()) >= 0.0002 - 1e-6
+    assert float(diag["g_nonvault_min"].item()) >= 0.15 - 1e-6
+    assert float(diag["lam_nonvault_min"].item()) >= 0.004 - 1e-6
+
+    # Vault-Forcing strictly active ONLY in train() mode and scales ONLY non-vault heads (leaving h=0,1,2 untouched!)
+    layer.train()
+    with torch.no_grad():
+        vf_one = torch.ones((1, 1, 1))
+        vf_four = torch.full((1, 1, 1), 4.0)
+        q1, k1, _, _ = layer._prep_qkv(x_const, vf_scale=vf_one)
+        q4, k4, _, _ = layer._prep_qkv(x_const, vf_scale=vf_four)
+    assert float((q1[:, :3] - q4[:, :3]).abs().max().item()) == 0.0
+    assert float((k1[:, :3] - k4[:, :3]).abs().max().item()) == 0.0
+    assert float((q1[:, 3:, 10, 60] * 4.0 - q4[:, 3:, 10, 60]).abs().max().item()) < 1e-4
+
+    # Eval mode must be 100% deterministic (Vault-Forcing off!)
+    tiny_v03 = KairosLM(_tiny_cfg("kairos_v03_softmax")).eval()
+    x_id = torch.randint(0, 256, (4, 16))
+    with torch.no_grad():
+        la, _, _ = tiny_v03(x_id, use_fla=False)
+        lb, _, _ = tiny_v03(x_id, use_fla=False)
+    assert float((la - lb).abs().max().item()) == 0.0
+
+    # Optimizer hygiene: u_proj, v_q_conv, v_k_conv, ssmax_log_tau -> no_decay; GDN alpha_proj & beta_proj -> BOTH decay!
+    m_hyb = KairosLM(default_config("kairos_v03_hybrid3to1"))
+    pm_sm = dict(m_sm.named_parameters())
+    pm_hyb = dict(m_hyb.named_parameters())
+    assert is_no_decay_or_fp32_param("blocks.0.mixer.clock.u_proj.weight", pm_sm["blocks.0.mixer.clock.u_proj.weight"])
+    assert is_no_decay_or_fp32_param("blocks.2.mixer.v_q_conv.weight", pm_sm["blocks.2.mixer.v_q_conv.weight"])
+    assert is_no_decay_or_fp32_param("blocks.2.mixer.ssmax_log_tau", pm_sm["blocks.2.mixer.ssmax_log_tau"])
+    assert not is_no_decay_or_fp32_param("blocks.0.mixer.alpha_proj.weight", pm_hyb["blocks.0.mixer.alpha_proj.weight"])
+    assert not is_no_decay_or_fp32_param("blocks.0.mixer.beta_proj.weight", pm_hyb["blocks.0.mixer.beta_proj.weight"])
+
+
+def test_gqa_shared_k_dekker_65k_precision_and_grad() -> None:
+    """Verify Exact-r_eff Shared-K 4:1 GQA Dekker packing in bf16 up to C=65,000 + clean autograd."""
+    torch.manual_seed(19)
+    B, H_q, H_kv, T, Dh = 1, 8, 2, 16, 64
+    q_c = torch.randn(B, H_q, T, 60, dtype=torch.bfloat16)
+    k_c = torch.randn(B, H_kv, T, 60, dtype=torch.bfloat16)
+    v = torch.randn(B, H_kv, T, Dh, dtype=torch.bfloat16)
+    clock_kv = torch.linspace(65000.0, 65015.0, steps=T).view(1, 1, T).expand(B, H_kv, T).clone().requires_grad_(True)
+    lambdas_q = torch.tensor([0.0, 0.0, 0.0005, 0.001, 0.004, 0.015, 0.03, 0.06], requires_grad=True)
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 60, 2, dtype=torch.float32) / 64.0))
+    rot_mask_kv = torch.tensor([[[0.0], [1.0]]], dtype=torch.float32)
+
+    qf, kf, _ = dekker_60_4_gqa_shared_k_pack(
+        q_c, k_c, v, clock_kv, lambdas_q, inv_freq, lam_ref=0.01, rot_mask_kv_f32=rot_mask_kv
+    )
+    kf_rep = kf.repeat_interleave(H_q // H_kv, dim=1)
+    dots = torch.matmul(qf[..., 60:].float(), kf_rep[..., 60:].float().transpose(-2, -1)) / math.sqrt(64.0)
+    c_rep = clock_kv.repeat_interleave(H_q // H_kv, dim=1)
+    expected = -lambdas_q.view(1, H_q, 1, 1) * (c_rep.unsqueeze(-1) - c_rep.unsqueeze(-2))
+    err = (dots - expected).abs()
+    assert float(err[:, :2].max().item()) == 0.0
+    assert float(err[:, 2].max().item()) < 2e-3
+    diag_err_ruler = float(torch.diagonal(err[0, 7]).max().item())
+    assert diag_err_ruler < 0.05, f"Expected <0.05 diag error at C=65k, got {diag_err_ruler}"
+
+    loss = (dots * torch.triu(torch.ones(T, T), diagonal=1)).sum()
+    dc, dlam = torch.autograd.grad(loss, (clock_kv, lambdas_q))
+    assert torch.isfinite(dc).all() and float(dc.abs().max().item()) > 1e-4
+    assert torch.isfinite(dlam).all() and float(dlam[2:].abs().min().item()) > 1e-2
 

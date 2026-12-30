@@ -222,6 +222,9 @@ class DeepFlooredRoleSplitClock(nn.Module):
         disc_lam_min: float = 0.004,
         ruler_lam_min: float = 0.015,
         n_vault_override: Optional[int] = None,
+        n_chronicle: int = 0,
+        chronicle_lam_min: float = 0.0002,
+        chronicle_lam_init: float = 0.0008,
     ) -> None:
         super().__init__()
         if mode not in ("ema", "linear"):
@@ -236,7 +239,10 @@ class DeepFlooredRoleSplitClock(nn.Module):
             self.n_vault = int(n_vault_override)
         else:
             self.n_vault = max(1, n_heads // 4) if n_heads > 1 else 0
-        rem = n_heads - self.n_vault
+        self.n_chronicle = int(n_chronicle)
+        self.n_free_eps = self.n_vault + self.n_chronicle
+        assert self.n_free_eps <= n_heads
+        rem = n_heads - self.n_free_eps
         self.n_ruler = min(2, rem) if rem > 1 else rem
         self.n_disc = max(0, rem - self.n_ruler)
 
@@ -254,6 +260,10 @@ class DeepFlooredRoleSplitClock(nn.Module):
                 if self.n_vault > 1
                 else torch.tensor([0.0008])
             )
+        if self.n_chronicle > 0:
+            eps_min_parts.append(torch.zeros(self.n_chronicle, dtype=torch.float32))
+            lam_min_parts.append(torch.full((self.n_chronicle,), chronicle_lam_min, dtype=torch.float32))
+            lam_init_parts.append(torch.full((self.n_chronicle,), chronicle_lam_init, dtype=torch.float32))
         if self.n_disc > 0:
             eps_min_parts.append(torch.full((self.n_disc,), disc_eps_min, dtype=torch.float32))
             lam_min_parts.append(torch.full((self.n_disc,), disc_lam_min, dtype=torch.float32))
@@ -291,7 +301,7 @@ class DeepFlooredRoleSplitClock(nn.Module):
         n_floored = self.n_disc + self.n_ruler
         if n_floored > 0:
             e_init = torch.cat(eps_init_floored, dim=0)
-            e_min_f = eps_min_vec[self.n_vault :]
+            e_min_f = eps_min_vec[self.n_free_eps :]
             frac = (e_init - e_min_f) / (1.0 - e_min_f).clamp(min=1e-4)
             self.eps_logit = nn.Parameter(_inv_sigmoid(frac))
         else:
@@ -316,6 +326,8 @@ class DeepFlooredRoleSplitClock(nn.Module):
                 b_parts = []
                 if self.n_vault > 0:
                     b_parts.append(torch.full((self.n_vault,), -1.5))
+                if self.n_chronicle > 0:
+                    b_parts.append(torch.full((self.n_chronicle,), -0.8))
                 if self.n_disc > 0:
                     b_parts.append(torch.linspace(-0.3, 0.3, steps=self.n_disc))
                 if self.n_ruler > 0:
@@ -331,10 +343,10 @@ class DeepFlooredRoleSplitClock(nn.Module):
     def get_epsilons(self) -> torch.Tensor:
         if self.eps_logit is None:
             return torch.zeros(self.n_heads, device=self.eps_min.device, dtype=torch.float32)
-        e_min_f = self.eps_min[self.n_vault :]
+        e_min_f = self.eps_min[self.n_free_eps :]
         floored = e_min_f + (1.0 - e_min_f) * torch.sigmoid(self.eps_logit.float())
-        if self.n_vault > 0:
-            zeros = torch.zeros(self.n_vault, device=floored.device, dtype=torch.float32)
+        if self.n_free_eps > 0:
+            zeros = torch.zeros(self.n_free_eps, device=floored.device, dtype=torch.float32)
             return torch.cat([zeros, floored], dim=0)
         return floored
 
@@ -409,11 +421,14 @@ def dekker_60_4_qk_pack(
     n_vault: int = 3,
     vault_mscale: bool = False,
     orig_max_len: int = 1024,
+    rot_mask_f32: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack rotated content `(q_c, k_c)` + 14-bit Dekker tail `[d_head-4:d_head]` for unmodified FlashAttention.
 
     `q_c` and `k_c` have shape `(B, H, T, d_head - 4)` (already `QK-RMSNorm`'d).
     `v_full` has shape `(B, H, T, d_head)`.
+    `lambdas_f32` has shape `(H,)` or `(B, H, 1)` (supporting per-sequence Vault-Forcing).
+    `rot_mask_f32` (optional `(1, H, 1)`) sets `0.0` on Zero-RoPE Chronicle heads and `1.0` on rotated heads.
     Exact dot-product identity:
         `<q_tail_m, k_tail_n> / sqrt(d_head) == -lambda_h * (C_{m,h} - C_{n,h})`
     with 14-bit double-`bf16` forward precision and exact `1.0x` autograd derivative wrt `z_full`.
@@ -424,8 +439,9 @@ def dekker_60_4_qk_pack(
     out_dtype = v_full.dtype
 
     scale_q = math.sqrt(float(d_head) / float(d_c))
-    q_rot = apply_clock_rotary_f32(q_c, clock_f32, inv_freq_f32) * scale_q
-    k_rot = apply_clock_rotary_f32(k_c, clock_f32, inv_freq_f32)
+    clock_rot = clock_f32 if rot_mask_f32 is None else (clock_f32 * rot_mask_f32)
+    q_rot = apply_clock_rotary_f32(q_c, clock_rot, inv_freq_f32) * scale_q
+    k_rot = apply_clock_rotary_f32(k_c, clock_rot, inv_freq_f32)
 
     if n_vault > 0 and (vault_ssmax is not None or (vault_mscale and T > orig_max_len)):
         mult = torch.ones((1, n_vault, T, 1), device=q_rot.device, dtype=torch.float32)
@@ -442,7 +458,8 @@ def dekker_60_4_qk_pack(
         s_bf16 = float(torch.tensor(float(d_head) ** 0.25, dtype=torch.bfloat16).item())
         _S_BF16_CACHE[d_head] = s_bf16
     z_scale = math.sqrt(float(d_head)) / s_bf16
-    z_full = (lambdas_f32.view(1, H, 1) * clock_f32) * z_scale
+    lam_b = lambdas_f32.view(1, H, 1) if lambdas_f32.ndim == 1 else lambdas_f32
+    z_full = (lam_b * clock_f32) * z_scale
 
     if out_dtype == torch.bfloat16:
         z_hi = z_full.detach().to(torch.bfloat16)
@@ -460,17 +477,92 @@ def dekker_60_4_qk_pack(
     return q_full, k_full, v_full.contiguous()
 
 
+def dekker_60_4_gqa_shared_k_pack(
+    q_c: torch.Tensor,
+    k_c: torch.Tensor,
+    v_full: torch.Tensor,
+    clock_kv_f32: torch.Tensor,
+    lambdas_q_f32: torch.Tensor,
+    inv_freq_f32: torch.Tensor,
+    lam_ref: float = 0.01,
+    rot_mask_kv_f32: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact-`r_eff` Shared-K GQA 14-bit Dekker packing (100% unmodified FA3, verified up to C=65k in bf16).
+
+    Allows multiple Q heads with distinct `lam_h` (including `lam_h = 0` Pure-NoPE Q heads and `lam_h > 0`
+    Chronicle/Discourse/Ruler Q heads) to share ONE K head carrying reference clock `lam_ref * C_kv` without
+    catastrophic bf16 diagonal cancellation.
+    """
+    B, H_q, T, d_c = q_c.shape
+    H_kv = k_c.shape[1]
+    assert H_q % H_kv == 0
+    G = H_q // H_kv
+    d_head = v_full.shape[-1]
+    assert d_head - d_c == 4
+    out_dtype = v_full.dtype
+
+    scale_q = math.sqrt(float(d_head) / float(d_c))
+    clock_rot_kv = clock_kv_f32 if rot_mask_kv_f32 is None else (clock_kv_f32 * rot_mask_kv_f32)
+    clock_rot_q = clock_rot_kv.repeat_interleave(G, dim=1)
+    q_rot = apply_clock_rotary_f32(q_c, clock_rot_q, inv_freq_f32) * scale_q
+    k_rot = apply_clock_rotary_f32(k_c, clock_rot_kv, inv_freq_f32)
+
+    s_bf16 = _S_BF16_CACHE.get(d_head)
+    if s_bf16 is None:
+        s_bf16 = float(torch.tensor(float(d_head) ** 0.25, dtype=torch.bfloat16).item())
+        _S_BF16_CACHE[d_head] = s_bf16
+    z_scale = math.sqrt(float(d_head)) / s_bf16
+
+    z_k = (lam_ref * clock_kv_f32) * z_scale  # (B, H_kv, T)
+    if out_dtype == torch.bfloat16:
+        z_k_hi = z_k.detach().to(torch.bfloat16)
+        z_k_lo = (z_k - z_k_hi.float()).to(torch.bfloat16)
+    else:
+        z_k_hi = z_k.to(out_dtype)
+        z_k_lo = torch.zeros_like(z_k_hi)
+    s_k = torch.full_like(z_k_hi, s_bf16)
+    k_tail = torch.stack([s_k, z_k_hi, s_k, z_k_lo], dim=-1)
+
+    lam_q = lambdas_q_f32.view(1, H_q, 1) if lambdas_q_f32.ndim == 1 else lambdas_q_f32
+    r_h = lam_q / lam_ref  # (1 or B, H_q, 1)
+    z_k_rep = z_k.repeat_interleave(G, dim=1)  # (B, H_q, T)
+
+    if out_dtype == torch.bfloat16:
+        q_s_raw = r_h * s_bf16
+        q_s_quant = q_s_raw.detach().to(torch.bfloat16)
+        # Straight-through exact gradient wrt lam_q while matching bf16 scalar applied to k_tail
+        q_s_ste = (q_s_raw + (q_s_quant.float() - q_s_raw.detach())).to(torch.bfloat16).expand(B, H_q, T)
+        r_eff = (q_s_quant.float() / s_bf16) + (r_h - r_h.detach())
+        rz = r_eff * z_k_rep
+        q0 = (-rz).detach().to(torch.bfloat16)
+        q2 = (-rz - q0.float()).to(torch.bfloat16)
+        q_tail = torch.stack([q0, q_s_ste, q2, q_s_ste], dim=-1)
+    else:
+        q_s = (r_h * s_bf16).to(out_dtype).expand(B, H_q, T)
+        rz = (r_h * z_k_rep).to(out_dtype)
+        zeros = torch.zeros_like(rz)
+        q_tail = torch.stack([-rz, q_s, zeros, q_s], dim=-1)
+
+    q_full = torch.cat([q_rot.to(out_dtype), q_tail], dim=-1).contiguous()
+    k_full = torch.cat([k_rot.to(out_dtype), k_tail], dim=-1).contiguous()
+    return q_full, k_full, v_full.contiguous()
+
+
 def apply_standard_rope_yarn(
     q: torch.Tensor,
     k: torch.Tensor,
     inv_freq_f32: torch.Tensor,
     use_yarn: bool = False,
     orig_max_len: int = 1024,
+    rope_base: float = 10000.0,
+    apply_mscale: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Apply standard RoPE (or exact Peng et al. Static YaRN scaling BOTH `q` and `k` by `mscale`).
+    """Apply standard RoPE (or exact Peng et al. Eq. 18 Static YaRN with log-frequency dimension ramp).
 
-    `q, k`: `(B, H, T, d_rot)`. When `use_yarn=True` and `T > orig_max_len`, scales BOTH `q` and `k`
-    by `mscale = 0.1 * ln(T / orig_max_len) + 1.0` to yield exact `mscale^2` logit temperature.
+    `q, k`: `(B, H, T, d_rot)`. When `use_yarn=True` and `T > orig_max_len`, ramps linearly in dimension
+    index `i` (log-frequency space) between `beta_fast = 32` (`low`) and `beta_slow = 1` (`high`), and
+    when `apply_mscale=True` scales BOTH `q` and `k` by `mscale = 0.1 * ln(T / orig_max_len) + 1.0` to
+    yield exact `mscale^2` logit temperature.
     """
     T = q.shape[2]
     d_rot = q.shape[-1]
@@ -480,11 +572,15 @@ def apply_standard_rope_yarn(
     mscale = 1.0
     if use_yarn and T > orig_max_len:
         scale = float(T) / float(orig_max_len)
-        wavelengths = 2.0 * math.pi / eff_freq
-        rotations = float(orig_max_len) / wavelengths
-        ramp = ((rotations - 1.0) / (32.0 - 1.0)).clamp(0.0, 1.0)
-        eff_freq = (1.0 - ramp) * (eff_freq / scale) + ramp * eff_freq
-        mscale = 0.1 * math.log(scale) + 1.0
+        dim_idx = torch.arange(P, device=q.device, dtype=torch.float32)
+        denom = 2.0 * math.log(rope_base)
+        low = (float(d_rot) * math.log(float(orig_max_len) / (2.0 * math.pi * 32.0))) / denom
+        high = (float(d_rot) * math.log(float(orig_max_len) / (2.0 * math.pi * 1.0))) / denom
+        # ramp_interp = 0 for high-freq (i <= low, keep unscaled); 1 for low-freq (i >= high, divide by scale)
+        ramp_interp = ((dim_idx - low) / max(1e-6, high - low)).clamp(0.0, 1.0)
+        eff_freq = (1.0 - ramp_interp) * eff_freq + ramp_interp * (eff_freq / scale)
+        if apply_mscale:
+            mscale = 0.1 * math.log(scale) + 1.0
 
     pos = torch.arange(T, device=q.device, dtype=torch.float32)
     angles = pos.view(1, 1, T, 1) * eff_freq.view(1, 1, 1, P)

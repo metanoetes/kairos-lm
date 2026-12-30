@@ -186,7 +186,7 @@ def train_and_audit_p0_arm(
         evaluate_d2_shadow_vault_and_mask2k,
         evaluate_lm_loss_131m,
     )
-    from kairos_lm.model import KairosLM, default_config
+    from kairos_lm.model import KairosLM, default_config, is_no_decay_or_fp32_param
 
     torch.set_float32_matmul_precision("high")
     t_total0 = time.time()
@@ -211,10 +211,6 @@ def train_and_audit_p0_arm(
     np.random.seed(seed)
 
     cfg = default_config(arm)
-    fp32_keep_tokens = (
-        "norm", "bias", "eps_logit", "spiral_eta", "gamma_logit", "alpha",
-        "ssmax_logit", "axis_proj", "band_mix", "so3_gate", "consult_gate", "lin_gate",
-    )
 
     if ckpt_path.exists() and not force_retrain:
         obj = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -304,8 +300,11 @@ def train_and_audit_p0_arm(
         tps_16k = benchmark_throughput(comp_model, seq_len=16384, batch_size=2, device="cuda")
 
         sd_save = {}
+        param_map = dict(raw_model.named_parameters())
         for k, v in raw_model.state_dict().items():
-            if v.is_floating_point() and v.ndim >= 2 and not any(tok in k for tok in fp32_keep_tokens):
+            p = param_map.get(k)
+            keep_fp32 = (p is not None and is_no_decay_or_fp32_param(k, p)) or (v.ndim < 2)
+            if v.is_floating_point() and not keep_fp32:
                 sd_save[k] = v.detach().to(torch.bfloat16).cpu()
             else:
                 sd_save[k] = v.detach().to(torch.float32).cpu()
@@ -335,7 +334,7 @@ def train_and_audit_p0_arm(
     model.load_state_dict(obj["state_dict"], strict=True)
     model = model.to(device="cuda", dtype=torch.bfloat16).eval()
     for n, p in model.named_parameters():
-        if p.ndim < 2 or any(tok in n for tok in fp32_keep_tokens):
+        if is_no_decay_or_fp32_param(n, p):
             p.data = p.data.float()
 
     enc = tiktoken.get_encoding("gpt2")
@@ -451,13 +450,21 @@ def train_and_audit_p0_arm(
 
     nv_dm = d2_raw["d2a_mass"]["buckets"]["all_target"]["nonvault_mean_dist_mass"]
     tr2k_all = d2_raw["d2b_losses"]["all_target"]["paired_deltas"]["truncate_2k_minus_intact"]["mean"]
+    ring_all = d2_raw["d2b_losses"]["all_target"]["paired_deltas"]["mask_nonvault_only_minus_intact"]["mean"]
     cf16_raw = d1a_raw["T16384"]["cal_neutral"]["both_way_acc"]
     cf16_vm = d1a_vm["T16384"]["cal_neutral"]["both_way_acc"]
+    raw_both16 = d1a_raw["T16384"]["raw_both_way_acc"]
+    dcf16 = d1a_raw["T16384"]["delta_cf_doc_clustered"]["mean"]
+    kv16_raw = fs_kv_raw["T16384_overwritten_acc"]
+    kv16_stale = fs_kv_raw["T16384_overwritten_stale_err"]
+    kv16_vm = fs_kv_vm["T16384_overwritten_acc"]
     print(
-        f"=== DONE {arm} ({total_sec:.0f}s, ~${out['est_usd']:.2f}) | FW5M={fw5m['nll_nats']:.4f} | WT103={wt['ppl']} | "
+        f"=== DONE {arm}@{steps} ({total_sec:.0f}s, ~${out['est_usd']:.2f}) | FW5M={fw5m['nll_nats']:.4f} | WT103={wt['ppl']} | "
         f"LAM={lam['acc']:.4f}/{lam['ppl']} | Py={py_res['code_all_nll']:.4f} (ind12={py_res['code_first_tok_indent12_nll']:.4f}) | "
         f"16kQ4={doc16k_raw['quarter_means_nats'][3]}/{doc16k_vm['quarter_means_nats'][3]} | "
-        f"nvDistMass={nv_dm:.4f} | tr2k-16k={tr2k_all:+.4f} | D1a16kBoth={cf16_raw:.3f}/{cf16_vm:.3f} ===",
+        f"nvDistMass={nv_dm:.4f} | tr2k-16k={tr2k_all:+.4f} | ring2k-16k={ring_all:+.5f} | "
+        f"D1a16k(cal={cf16_raw:.3f}/{cf16_vm:.3f}, rawBoth={raw_both16:.3f}, dCF={dcf16:+.2f}) | "
+        f"KV16k={kv16_raw:.3f}(stale={kv16_stale:.3f})/{kv16_vm:.3f} ===",
         flush=True,
     )
     return out
@@ -484,17 +491,26 @@ def main(
         print(f"Saved H100 smoke report -> {smoke_path} (est ${res['est_usd']:.3f})")
         return
 
-    arm_list = [a.strip() for a in arms.split(",") if a.strip()] if arms.strip() else list(VALID_ARMS)
+    raw_specs = [a.strip() for a in arms.split(",") if a.strip()] if arms.strip() else list(VALID_ARMS)
+    arm_specs: List[tuple[str, int]] = []
+    for spec in raw_specs:
+        if ":" in spec:
+            aname, asteps = spec.split(":", 1)
+            arm_specs.append((aname.strip(), int(asteps.strip())))
+        else:
+            arm_specs.append((spec, steps))
+
     futs = [
-        train_and_audit_p0_arm.spawn(arm=arm, seed=seed, steps=steps, python_mix_frac=python_mix_frac)
-        for arm in arm_list
+        train_and_audit_p0_arm.spawn(arm=aname, seed=seed, steps=asteps, python_mix_frac=python_mix_frac)
+        for aname, asteps in arm_specs
     ]
     results = [f.get() for f in futs]
     total_usd = round(sum(r["est_usd"] for r in results), 3)
     payload = {
-        "mode": "p0_124m_4arm_seed0",
+        "mode": "p0_124m_seed0",
         "seed": seed,
         "steps": steps,
+        "arm_specs": [{"arm": a, "steps": s} for a, s in arm_specs],
         "python_mix_frac": python_mix_frac,
         "total_est_usd": total_usd,
         "runs": results,

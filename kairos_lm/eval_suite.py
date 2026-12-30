@@ -436,8 +436,31 @@ def evaluate_d2_shadow_vault_and_mask2k(
     sm_layer_ids = [i for i, blk in enumerate(model.blocks) if blk.is_softmax]
     n_sm = len(sm_layer_ids)
     n_heads = model.cfg.n_heads
-    first_sm = model.blocks[sm_layer_ids[0]].mixer
-    nv_idx = first_sm.n_vault if first_sm.mode in ("kairos_dekker", "kairos_v02") else min(3, n_heads)
+    layer_n_vault: List[int] = []
+    layer_n_pure_nope: List[int] = []
+    layer_n_chronicle: List[int] = []
+    for lid in sm_layer_ids:
+        mx = model.blocks[lid].mixer
+        if mx.mode in ("kairos_dekker", "kairos_v02", "kairos_v03", "kairos_v03_early"):
+            layer_n_vault.append(int(mx.n_vault))
+            layer_n_pure_nope.append(int(getattr(mx, "n_pure_nope", 0)))
+            layer_n_chronicle.append(int(getattr(mx, "n_chronicle", 0)))
+        else:
+            layer_n_vault.append(int(min(3, n_heads)))
+            layer_n_pure_nope.append(0)
+            layer_n_chronicle.append(0)
+
+    vault_mask = np.zeros((n_sm, n_heads), dtype=bool)
+    nope_mask = np.zeros((n_sm, n_heads), dtype=bool)
+    chron_mask = np.zeros((n_sm, n_heads), dtype=bool)
+    for si in range(n_sm):
+        nv_i = layer_n_vault[si]
+        vault_mask[si, :nv_i] = True
+        if layer_n_chronicle[si] > 0:
+            np_i = layer_n_pure_nope[si]
+            nope_mask[si, :np_i] = True
+            chron_mask[si, np_i : np_i + layer_n_chronicle[si]] = True
+    nonvault_mask = ~vault_mask
 
     cond_names = ("intact_native", "intact_exact", "truncate_2k", "mask_all_heads", "mask_vault_only", "mask_nonvault_only")
     cond_losses: Dict[str, np.ndarray] = {c: np.zeros((n_docs, target_len), dtype=np.float64) for c in cond_names}
@@ -483,7 +506,8 @@ def evaluate_d2_shadow_vault_and_mask2k(
     mass_summary: Dict[str, Any] = {
         "softmax_layer_ids": sm_layer_ids,
         "n_heads": n_heads,
-        "n_vault_heads": int(nv_idx),
+        "n_vault_heads": int(max(layer_n_vault)) if layer_n_vault else 0,
+        "n_vault_heads_per_layer": layer_n_vault,
         "parity_max_doc_nll_diff": round(parity_max_diff, 6),
         "buckets": {},
     }
@@ -491,16 +515,22 @@ def evaluate_d2_shadow_vault_and_mask2k(
         denom = max(1, cnt_b[b])
         mdm = sum_dm[b] / denom
         mmw = sum_mw[b] / denom
-        mass_summary["buckets"][b] = {
+        b_row: Dict[str, Any] = {
             "total_tokens": int(cnt_b[b]),
-            "vault_mean_dist_mass": round(float(mdm[:, :nv_idx].mean()), 5),
-            "nonvault_mean_dist_mass": round(float(mdm[:, nv_idx:].mean()), 5),
-            "nonvault_max_head_dist_mass": round(float(mdm[:, nv_idx:].max()), 5),
-            "vault_mean_max_dist_w": round(float(mmw[:, :nv_idx].mean()), 5),
-            "nonvault_mean_max_dist_w": round(float(mmw[:, nv_idx:].mean()), 5),
+            "vault_mean_dist_mass": round(float(mdm[vault_mask].mean()), 5) if vault_mask.any() else 0.0,
+            "nonvault_mean_dist_mass": round(float(mdm[nonvault_mask].mean()), 5) if nonvault_mask.any() else 0.0,
+            "nonvault_max_head_dist_mass": round(float(mdm[nonvault_mask].max()), 5) if nonvault_mask.any() else 0.0,
+            "vault_mean_max_dist_w": round(float(mmw[vault_mask].mean()), 5) if vault_mask.any() else 0.0,
+            "nonvault_mean_max_dist_w": round(float(mmw[nonvault_mask].mean()), 5) if nonvault_mask.any() else 0.0,
             "per_head_avg_dist_mass": [round(float(v), 5) for v in mdm.mean(axis=0).tolist()],
             "dist_mass_by_layer": [[round(float(x), 5) for x in row] for row in mdm.tolist()],
         }
+        if chron_mask.any():
+            b_row["pure_nope_mean_dist_mass"] = round(float(mdm[nope_mask].mean()), 5) if nope_mask.any() else 0.0
+            b_row["pure_nope_mean_max_dist_w"] = round(float(mmw[nope_mask].mean()), 5) if nope_mask.any() else 0.0
+            b_row["chronicle_mean_dist_mass"] = round(float(mdm[chron_mask].mean()), 5)
+            b_row["chronicle_mean_max_dist_w"] = round(float(mmw[chron_mask].mean()), 5)
+        mass_summary["buckets"][b] = b_row
 
     buckets_loss: Dict[str, Any] = {}
     for bname, bmask in ext_masks.items():
