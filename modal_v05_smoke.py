@@ -303,7 +303,10 @@ def _audit_64k_hybrid_fp8_vault() -> Dict[str, float]:
 @app.function(image=gpu_image, gpu="H100", timeout=1200)
 def run_v05_smoke_h100() -> Dict[str, Any]:
     t0 = time.time()
-    torch.set_float32_matmul_precision("high")
+    # Strict pure fp32 (NO TF32!) during GPU vs CPU Triton kernel parity check!
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     gpu = torch.cuda.get_device_name(0)
     print(f"=== Kairos v0.5 H100 Smoke & 1.2B CUDAGraph Proof ({gpu}) ===", flush=True)
 
@@ -313,6 +316,11 @@ def run_v05_smoke_h100() -> Dict[str, Any]:
         "gqa_16x4_d64_cft_tdiff": _check_fp32_triton_parity("16:4 d64 cft+tdiff", 16, 4, 64, "cft_powerlaw", "gqa_tdiff"),
         "gqa_16x4_d128_linear_dconsult": _check_fp32_triton_parity("16:4 d128 linear+dconsult", 16, 4, 128, "linear", "delta_consult"),
     }
+
+    # Enable TensorCore TF32/bf16 speed for 64k audit, 350M Muon bench, and 1.2B CUDAGraph decode
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 
     # 2. 64k Hybrid 124 FP8 + 4 BF16 Vault precision proof
     fp8_audit = _audit_64k_hybrid_fp8_vault()
