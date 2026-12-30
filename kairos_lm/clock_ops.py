@@ -361,6 +361,7 @@ class DeepFlooredRoleSplitClock(nn.Module):
         chronicle_lam_init: float = 0.0008,
         chronicle_lam_max: Optional[float] = None,
         external_proj: bool = False,
+        n_ruler_override: Optional[int] = None,
     ) -> None:
         super().__init__()
         if mode not in ("ema", "linear"):
@@ -382,7 +383,10 @@ class DeepFlooredRoleSplitClock(nn.Module):
         self.n_free_eps = self.n_vault + self.n_chronicle
         assert self.n_free_eps <= n_heads
         rem = n_heads - self.n_free_eps
-        self.n_ruler = min(2, rem) if rem > 1 else rem
+        if n_ruler_override is not None:
+            self.n_ruler = min(int(n_ruler_override), rem)
+        else:
+            self.n_ruler = min(2, rem) if rem > 1 else rem
         self.n_disc = max(0, rem - self.n_ruler)
 
         # Build strict floor & lambda-min buffers

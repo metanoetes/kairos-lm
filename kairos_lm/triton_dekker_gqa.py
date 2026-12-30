@@ -1,0 +1,1130 @@
+"""Fused GQA Triton QK-RMSNorm + SSMax + Single-Trig RoPE + Exact-`r_eff` 14-bit Dekker Packer (`Kairos v0.5`).
+
+Supports arbitrary `H_q : H_kv` GQA (`16:4`, `16:8`, `8:2`) and `D_HEAD in {64, 128}` (`D_C = D_HEAD - 4`)
+inside ONE `torch.library.custom_op` (`0` Dynamo graph breaks under `torch.compile`) via two clean, zero-atomic
+Triton kernels (`pack_k_gqa` over `H_kv` + `pack_q_gqa` over `H_q`).
+
+Layout across `H_kv` KV heads (`G = H_q // H_kv` Q heads per KV head):
+  - `L0-L1` (`N_VAULT_KV = 0`): all `H_kv` KV heads & `H_q` Q heads are Deep-Floored Non-Vault (RoPE + Dekker).
+  - `L2+`   (`N_VAULT_KV = 1`):
+      * `hk = 0` (Global Zero-RoPE Vault): `0` RoPE, `K_0` packs reference clock `lam_ref_kv[0] * C_0`
+        (where `C_0` can be linear `C_t` OR CFT log-time `log(1 + C_t / c_0)`!).
+        - `hq in [0, N_NOPE_Q)`: Pure-NoPE (`lam_q == 0` -> exact `[0, 0, 0, 0]` Dekker tail, `SSMax`).
+        - `hq in [N_NOPE_Q, G)`: Dual-Rate Chronicle (`lam_q > 0` -> exact `r_eff` STE Dekker tail, `SSMax`).
+      * `hk >= 1` (Deep-Floored Non-Vault, ring-evictable): single-trig RoPE + 14-bit Dekker tail.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Tuple
+
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except Exception:
+    triton = None
+    tl = None
+    HAS_TRITON = False
+
+
+_S_BF16_MAP: dict[int, float] = {
+    16: float(torch.tensor(16.0 ** 0.25, dtype=torch.bfloat16).item()),
+    32: float(torch.tensor(32.0 ** 0.25, dtype=torch.bfloat16).item()),
+    64: float(torch.tensor(64.0 ** 0.25, dtype=torch.bfloat16).item()),
+    128: float(torch.tensor(128.0 ** 0.25, dtype=torch.bfloat16).item()),
+    256: float(torch.tensor(256.0 ** 0.25, dtype=torch.bfloat16).item()),
+}
+
+
+def _rms_norm_ref(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    xf = x.float()
+    rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return xf * rms * w.float()
+
+
+def _pytorch_gqa_dekker_pack_ref(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    qw_nope: torch.Tensor,
+    qw_chron: torch.Tensor,
+    qw_nv: torch.Tensor,
+    kw_vault: torch.Tensor,
+    kw_nv: torch.Tensor,
+    clock_kv: torch.Tensor,
+    lam_q: torch.Tensor,
+    lam_ref_kv: torch.Tensor,
+    inv_freq: torch.Tensor,
+    ssmax_vault: torch.Tensor,
+    n_nope_q: int,
+    n_vault_kv: int,
+    n_q_heads: int,
+    n_kv_heads: int,
+    d_head: int,
+    split_bf16: bool,
+    eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact PyTorch reference (used on CPU and for pure-fp32 Triton forward/backward parity tests)."""
+    B, T, _ = q_in.shape
+    out_dtype = q_in.dtype
+    d_c = d_head - 4
+    G = n_q_heads // n_kv_heads
+    n_vault_q = n_vault_kv * G
+    s_bf16 = _S_BF16_MAP[d_head]
+    z_scale = math.sqrt(float(d_head)) / s_bf16
+    scale_q = math.sqrt(float(d_head) / float(d_c))
+    P = d_c // 2
+
+    q_4d = q_in.reshape(B, T, n_q_heads, d_c).transpose(1, 2)  # (B, H_q, T, d_c)
+    k_4d = k_in.reshape(B, T, n_kv_heads, d_c).transpose(1, 2)  # (B, H_kv, T, d_c)
+
+    # --- 1. Pack K across H_kv heads ---
+    k_parts = []
+    z_k_all = (lam_ref_kv.float().view(1, n_kv_heads, 1) * clock_kv.float()) * z_scale  # (B, H_kv, T)
+    if split_bf16:
+        zk_hi_v = z_k_all.to(torch.bfloat16).float()
+        zk_hi = z_k_all + (zk_hi_v - z_k_all).detach()
+        zk_lo = (z_k_all - zk_hi_v).to(torch.bfloat16).float().detach()
+    else:
+        zk_hi = z_k_all
+        zk_lo = torch.zeros_like(z_k_all)
+    s_k = torch.full_like(zk_hi, s_bf16)
+
+    if n_vault_kv > 0:
+        kv_n = _rms_norm_ref(k_4d[:, :n_vault_kv], kw_vault, eps)
+        kt_v = torch.stack(
+            [s_k[:, :n_vault_kv], zk_hi[:, :n_vault_kv], s_k[:, :n_vault_kv], zk_lo[:, :n_vault_kv]], dim=-1
+        )
+        k_parts.append(torch.cat([kv_n, kt_v], dim=-1))
+
+    if n_kv_heads > n_vault_kv:
+        knv_n = _rms_norm_ref(k_4d[:, n_vault_kv:], kw_nv, eps)
+        ang_k = clock_kv[:, n_vault_kv:].float().unsqueeze(-1) * inv_freq[:P].float().view(1, 1, 1, P)
+        ck, sk = torch.cos(ang_k), torch.sin(ang_k)
+        k0, k1 = knv_n[..., 0::2], knv_n[..., 1::2]
+        knv_rot = torch.stack([k0 * ck - k1 * sk, k0 * sk + k1 * ck], dim=-1).flatten(-2)
+        kt_nv = torch.stack(
+            [s_k[:, n_vault_kv:], zk_hi[:, n_vault_kv:], s_k[:, n_vault_kv:], zk_lo[:, n_vault_kv:]], dim=-1
+        )
+        k_parts.append(torch.cat([knv_rot, kt_nv], dim=-1))
+
+    k_out = torch.cat(k_parts, dim=1).to(out_dtype).contiguous()
+
+    # --- 2. Pack Q across H_q heads (exact r_eff STE against quantized K tail!) ---
+    q_parts = []
+    lam_ref_rep = lam_ref_kv.float().repeat_interleave(G).view(1, n_q_heads, 1)  # (1, H_q, 1)
+    r_h = lam_q.float().unsqueeze(-1) / lam_ref_rep.clamp(min=1e-12)  # (B, H_q, 1)
+    z_k_rep = z_k_all.repeat_interleave(G, dim=1)  # (B, H_q, T)
+
+    if split_bf16:
+        qs_raw = r_h * s_bf16
+        qs_quant = qs_raw.to(torch.bfloat16).float()
+        qs_ste = (qs_raw + (qs_quant - qs_raw).detach()).expand(B, n_q_heads, T)
+        r_eff = (qs_quant / s_bf16) + (r_h - r_h.detach())
+        rz = r_eff * z_k_rep
+        q0_v = (-rz).to(torch.bfloat16).float()
+        q0_ste = (-rz) + (q0_v - (-rz)).detach()
+        q2_lo = ((-rz) - q0_v).to(torch.bfloat16).float().detach()
+    else:
+        qs_ste = (r_h * s_bf16).expand(B, n_q_heads, T)
+        rz = r_h * z_k_rep
+        q0_ste = -rz
+        q2_lo = torch.zeros_like(rz)
+
+    if n_nope_q > 0:
+        qn_n = _rms_norm_ref(q_4d[:, :n_nope_q], qw_nope, eps)
+        ssm_n = ssmax_vault[:n_nope_q].float().unsqueeze(0).unsqueeze(-1)
+        qn_sc = qn_n * (scale_q * ssm_n)
+        zeros_t = torch.zeros((B, n_nope_q, T, 4), device=q_in.device, dtype=torch.float32)
+        q_parts.append(torch.cat([qn_sc, zeros_t], dim=-1))
+
+    if n_vault_q > n_nope_q:
+        qc_n = _rms_norm_ref(q_4d[:, n_nope_q:n_vault_q], qw_chron, eps)
+        ssm_c = ssmax_vault[n_nope_q:n_vault_q].float().unsqueeze(0).unsqueeze(-1)
+        qc_sc = qc_n * (scale_q * ssm_c)
+        qt_c = torch.stack(
+            [
+                q0_ste[:, n_nope_q:n_vault_q],
+                qs_ste[:, n_nope_q:n_vault_q],
+                q2_lo[:, n_nope_q:n_vault_q],
+                qs_ste[:, n_nope_q:n_vault_q],
+            ],
+            dim=-1,
+        )
+        q_parts.append(torch.cat([qc_sc, qt_c], dim=-1))
+
+    if n_q_heads > n_vault_q:
+        qnv_n = _rms_norm_ref(q_4d[:, n_vault_q:], qw_nv, eps)
+        clk_nv_rep = clock_kv[:, n_vault_kv:].float().repeat_interleave(G, dim=1)
+        ang_q = clk_nv_rep.unsqueeze(-1) * inv_freq[:P].float().view(1, 1, 1, P)
+        cq, sq = torch.cos(ang_q), torch.sin(ang_q)
+        q0, q1 = qnv_n[..., 0::2], qnv_n[..., 1::2]
+        qnv_rot = torch.stack([(q0 * cq - q1 * sq) * scale_q, (q0 * sq + q1 * cq) * scale_q], dim=-1).flatten(-2)
+        qt_nv = torch.stack(
+            [q0_ste[:, n_vault_q:], qs_ste[:, n_vault_q:], q2_lo[:, n_vault_q:], qs_ste[:, n_vault_q:]], dim=-1
+        )
+        q_parts.append(torch.cat([qnv_rot, qt_nv], dim=-1))
+
+    q_out = torch.cat(q_parts, dim=1).to(out_dtype).contiguous()
+    return q_out, k_out
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _gqa_dekker_pack_k_fwd_kernel(
+        KIN_ptr,
+        KW_V_ptr,
+        KW_NV_ptr,
+        CLK_ptr,
+        LREF_ptr,
+        INVF_ptr,
+        KOUT_ptr,
+        stride_kb,
+        stride_kt,
+        stride_kob,
+        stride_koh,
+        stride_kot,
+        T,
+        s_bf16,
+        z_scale,
+        eps,
+        N_VAULT_KV: tl.constexpr,
+        H_KV: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        D_C: tl.constexpr,
+        P_C: tl.constexpr,
+        P_PAD: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        SPLIT_BF16: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // H_KV
+        hk = pid_bh % H_KV
+
+        offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        offs_t64 = offs_t.to(tl.int64)
+        mask_t = offs_t < T
+        offs_p = tl.arange(0, P_PAD)
+        is_c = offs_p < P_C
+        mask = mask_t[:, None] & is_c[None, :]
+        p2 = (2 * offs_p)[None, :]
+
+        in_off = hk * D_C + p2
+        k_row = b * stride_kb + offs_t64[:, None] * stride_kt + in_off
+        ko_base = b * stride_kob + hk * stride_koh + offs_t64[:, None] * stride_kot
+
+        k0 = tl.load(KIN_ptr + k_row, mask=mask, other=0.0).to(tl.float32)
+        k1 = tl.load(KIN_ptr + k_row + 1, mask=mask, other=0.0).to(tl.float32)
+        inv_rk = tl.rsqrt(tl.sum(k0 * k0 + k1 * k1, axis=1) * (1.0 / D_C) + eps)[:, None]
+
+        if hk < N_VAULT_KV:
+            kw0 = tl.load(KW_V_ptr + p2, mask=is_c[None, :], other=0.0).to(tl.float32)
+            kw1 = tl.load(KW_V_ptr + p2 + 1, mask=is_c[None, :], other=0.0).to(tl.float32)
+            ky0 = k0 * inv_rk * kw0
+            ky1 = k1 * inv_rk * kw1
+        else:
+            kw0 = tl.load(KW_NV_ptr + p2, mask=is_c[None, :], other=0.0).to(tl.float32)
+            kw1 = tl.load(KW_NV_ptr + p2 + 1, mask=is_c[None, :], other=0.0).to(tl.float32)
+            kn0 = k0 * inv_rk * kw0
+            kn1 = k1 * inv_rk * kw1
+            c_off = (b * H_KV + hk) * T + offs_t64
+            clk = tl.load(CLK_ptr + c_off, mask=mask_t, other=0.0).to(tl.float32)
+            invf = tl.load(INVF_ptr + offs_p, mask=is_c, other=0.0).to(tl.float32)
+            ang = clk[:, None] * invf[None, :]
+            cp, sp = tl.cos(ang), tl.sin(ang)
+            ky0 = kn0 * cp - kn1 * sp
+            ky1 = kn0 * sp + kn1 * cp
+
+        tl.store(KOUT_ptr + ko_base + p2, ky0, mask=mask)
+        tl.store(KOUT_ptr + ko_base + p2 + 1, ky1, mask=mask)
+
+        # 14-bit Dekker K tail: [s_k, z_hi, s_k, z_lo]
+        c_off = (b * H_KV + hk) * T + offs_t64
+        clk = tl.load(CLK_ptr + c_off, mask=mask_t, other=0.0).to(tl.float32)
+        lref = tl.load(LREF_ptr + hk).to(tl.float32)
+        zk = (lref * clk) * z_scale
+        if SPLIT_BF16:
+            zk_hi = zk.to(tl.bfloat16)
+            zk_lo = (zk - zk_hi.to(tl.float32)).to(tl.bfloat16)
+        else:
+            zk_hi = zk
+            zk_lo = tl.zeros_like(zk)
+        ko_t = b * stride_kob + hk * stride_koh + offs_t64 * stride_kot
+        s_vec = tl.full([BLOCK_T], s_bf16, dtype=tl.float32)
+        tl.store(KOUT_ptr + ko_t + D_C + 0, s_vec, mask=mask_t)
+        tl.store(KOUT_ptr + ko_t + D_C + 1, zk_hi, mask=mask_t)
+        tl.store(KOUT_ptr + ko_t + D_C + 2, s_vec, mask=mask_t)
+        tl.store(KOUT_ptr + ko_t + D_C + 3, zk_lo, mask=mask_t)
+
+    @triton.jit
+    def _gqa_dekker_pack_q_fwd_kernel(
+        QIN_ptr,
+        QW_NOPE_ptr,
+        QW_CHRON_ptr,
+        QW_NV_ptr,
+        CLK_ptr,
+        LAMQ_ptr,
+        LREF_ptr,
+        INVF_ptr,
+        SSMAX_ptr,
+        QOUT_ptr,
+        stride_qb,
+        stride_qt,
+        stride_qob,
+        stride_qoh,
+        stride_qot,
+        T,
+        s_bf16,
+        z_scale,
+        scale_q,
+        eps,
+        N_NOPE_Q: tl.constexpr,
+        N_VAULT_Q: tl.constexpr,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        D_C: tl.constexpr,
+        P_C: tl.constexpr,
+        P_PAD: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        SPLIT_BF16: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // H_Q
+        hq = pid_bh % H_Q
+        hk = hq // G
+
+        offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        offs_t64 = offs_t.to(tl.int64)
+        mask_t = offs_t < T
+        offs_p = tl.arange(0, P_PAD)
+        is_c = offs_p < P_C
+        mask = mask_t[:, None] & is_c[None, :]
+        p2 = (2 * offs_p)[None, :]
+
+        in_off = hq * D_C + p2
+        q_row = b * stride_qb + offs_t64[:, None] * stride_qt + in_off
+        qo_base = b * stride_qob + hq * stride_qoh + offs_t64[:, None] * stride_qot
+        qo_t = b * stride_qob + hq * stride_qoh + offs_t64 * stride_qot
+
+        q0 = tl.load(QIN_ptr + q_row, mask=mask, other=0.0).to(tl.float32)
+        q1 = tl.load(QIN_ptr + q_row + 1, mask=mask, other=0.0).to(tl.float32)
+        inv_rq = tl.rsqrt(tl.sum(q0 * q0 + q1 * q1, axis=1) * (1.0 / D_C) + eps)[:, None]
+
+        if hq < N_NOPE_Q:
+            qw0 = tl.load(QW_NOPE_ptr + p2, mask=is_c[None, :], other=0.0).to(tl.float32)
+            qw1 = tl.load(QW_NOPE_ptr + p2 + 1, mask=is_c[None, :], other=0.0).to(tl.float32)
+            ssm = tl.load(SSMAX_ptr + hq * T + offs_t64, mask=mask_t, other=1.0).to(tl.float32)[:, None]
+            sc = scale_q * ssm
+            tl.store(QOUT_ptr + qo_base + p2, q0 * inv_rq * qw0 * sc, mask=mask)
+            tl.store(QOUT_ptr + qo_base + p2 + 1, q1 * inv_rq * qw1 * sc, mask=mask)
+            z0 = tl.zeros([BLOCK_T], dtype=tl.float32)
+            tl.store(QOUT_ptr + qo_t + D_C + 0, z0, mask=mask_t)
+            tl.store(QOUT_ptr + qo_t + D_C + 1, z0, mask=mask_t)
+            tl.store(QOUT_ptr + qo_t + D_C + 2, z0, mask=mask_t)
+            tl.store(QOUT_ptr + qo_t + D_C + 3, z0, mask=mask_t)
+        else:
+            c_off = (b * H_KV + hk) * T + offs_t64
+            clk = tl.load(CLK_ptr + c_off, mask=mask_t, other=0.0).to(tl.float32)
+            if hq < N_VAULT_Q:
+                qw0 = tl.load(QW_CHRON_ptr + p2, mask=is_c[None, :], other=0.0).to(tl.float32)
+                qw1 = tl.load(QW_CHRON_ptr + p2 + 1, mask=is_c[None, :], other=0.0).to(tl.float32)
+                ssm = tl.load(SSMAX_ptr + hq * T + offs_t64, mask=mask_t, other=1.0).to(tl.float32)[:, None]
+                sc = scale_q * ssm
+                qy0 = q0 * inv_rq * qw0 * sc
+                qy1 = q1 * inv_rq * qw1 * sc
+            else:
+                qw0 = tl.load(QW_NV_ptr + p2, mask=is_c[None, :], other=0.0).to(tl.float32)
+                qw1 = tl.load(QW_NV_ptr + p2 + 1, mask=is_c[None, :], other=0.0).to(tl.float32)
+                qn0 = q0 * inv_rq * qw0
+                qn1 = q1 * inv_rq * qw1
+                invf = tl.load(INVF_ptr + offs_p, mask=is_c, other=0.0).to(tl.float32)
+                ang = clk[:, None] * invf[None, :]
+                cp, sp = tl.cos(ang), tl.sin(ang)
+                qy0 = (qn0 * cp - qn1 * sp) * scale_q
+                qy1 = (qn0 * sp + qn1 * cp) * scale_q
+
+            tl.store(QOUT_ptr + qo_base + p2, qy0, mask=mask)
+            tl.store(QOUT_ptr + qo_base + p2 + 1, qy1, mask=mask)
+
+            lam_q = tl.load(LAMQ_ptr + b * H_Q + hq).to(tl.float32)
+            lref = tl.load(LREF_ptr + hk).to(tl.float32)
+            r_h = lam_q / tl.maximum(lref, 1e-12)
+            zk = (lref * clk) * z_scale
+            if SPLIT_BF16:
+                qs_q = (r_h * s_bf16).to(tl.bfloat16)
+                r_eff = qs_q.to(tl.float32) / s_bf16
+                rz = r_eff * zk
+                q0_t = (-rz).to(tl.bfloat16)
+                q2_t = ((-rz) - q0_t.to(tl.float32)).to(tl.bfloat16)
+                qs_vec = tl.full([BLOCK_T], 0.0, dtype=tl.float32) + qs_q.to(tl.float32)
+                tl.store(QOUT_ptr + qo_t + D_C + 0, q0_t, mask=mask_t)
+                tl.store(QOUT_ptr + qo_t + D_C + 1, qs_vec, mask=mask_t)
+                tl.store(QOUT_ptr + qo_t + D_C + 2, q2_t, mask=mask_t)
+                tl.store(QOUT_ptr + qo_t + D_C + 3, qs_vec, mask=mask_t)
+            else:
+                rz = r_h * zk
+                qs_vec = tl.full([BLOCK_T], 0.0, dtype=tl.float32) + (r_h * s_bf16)
+                z0 = tl.zeros([BLOCK_T], dtype=tl.float32)
+                tl.store(QOUT_ptr + qo_t + D_C + 0, -rz, mask=mask_t)
+                tl.store(QOUT_ptr + qo_t + D_C + 1, qs_vec, mask=mask_t)
+                tl.store(QOUT_ptr + qo_t + D_C + 2, z0, mask=mask_t)
+                tl.store(QOUT_ptr + qo_t + D_C + 3, qs_vec, mask=mask_t)
+
+    @triton.jit
+    def _gqa_dekker_pack_k_bwd_kernel(
+        DKOUT_ptr,
+        KIN_ptr,
+        KW_V_ptr,
+        KW_NV_ptr,
+        CLK_ptr,
+        LREF_ptr,
+        INVF_ptr,
+        DKIN_ptr,
+        DKW_V_ptr,
+        DKW_NV_ptr,
+        DCLK_ptr,
+        stride_kb,
+        stride_kt,
+        stride_dkb,
+        stride_dkt,
+        stride_kob,
+        stride_koh,
+        stride_kot,
+        T,
+        z_scale,
+        eps,
+        N_VAULT_KV: tl.constexpr,
+        H_KV: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        D_C: tl.constexpr,
+        P_C: tl.constexpr,
+        P_PAD: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // H_KV
+        hk = pid_bh % H_KV
+
+        offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        offs_t64 = offs_t.to(tl.int64)
+        mask_t = offs_t < T
+        offs_p = tl.arange(0, P_PAD)
+        is_c = offs_p < P_C
+        mask = mask_t[:, None] & is_c[None, :]
+        p2 = (2 * offs_p)[None, :]
+
+        in_off = hk * D_C + p2
+        k_row = b * stride_kb + offs_t64[:, None] * stride_kt + in_off
+        dk_row = b * stride_dkb + offs_t64[:, None] * stride_dkt + in_off
+        ko_base = b * stride_kob + hk * stride_koh + offs_t64[:, None] * stride_kot
+        ko_t = b * stride_kob + hk * stride_koh + offs_t64 * stride_kot
+
+        dky0 = tl.load(DKOUT_ptr + ko_base + p2, mask=mask, other=0.0).to(tl.float32)
+        dky1 = tl.load(DKOUT_ptr + ko_base + p2 + 1, mask=mask, other=0.0).to(tl.float32)
+        k0 = tl.load(KIN_ptr + k_row, mask=mask, other=0.0).to(tl.float32)
+        k1 = tl.load(KIN_ptr + k_row + 1, mask=mask, other=0.0).to(tl.float32)
+        inv_rk = tl.rsqrt(tl.sum(k0 * k0 + k1 * k1, axis=1) * (1.0 / D_C) + eps)[:, None]
+        kh0, kh1 = k0 * inv_rk, k1 * inv_rk
+
+        c_off = (b * H_KV + hk) * T + offs_t64
+        lref = tl.load(LREF_ptr + hk).to(tl.float32)
+        dzk = tl.load(DKOUT_ptr + ko_t + D_C + 1, mask=mask_t, other=0.0).to(tl.float32)
+        dclk_k = dzk * (lref * z_scale)
+
+        if hk < N_VAULT_KV:
+            kw0 = tl.load(KW_V_ptr + p2, mask=is_c[None, :], other=0.0).to(tl.float32)
+            kw1 = tl.load(KW_V_ptr + p2 + 1, mask=is_c[None, :], other=0.0).to(tl.float32)
+            dkn0, dkn1 = dky0, dky1
+            tl.atomic_add(DKW_V_ptr + (2 * offs_p), tl.sum(dkn0 * kh0, axis=0), mask=is_c)
+            tl.atomic_add(DKW_V_ptr + (2 * offs_p) + 1, tl.sum(dkn1 * kh1, axis=0), mask=is_c)
+        else:
+            kw0 = tl.load(KW_NV_ptr + p2, mask=is_c[None, :], other=0.0).to(tl.float32)
+            kw1 = tl.load(KW_NV_ptr + p2 + 1, mask=is_c[None, :], other=0.0).to(tl.float32)
+            clk = tl.load(CLK_ptr + c_off, mask=mask_t, other=0.0).to(tl.float32)
+            invf = tl.load(INVF_ptr + offs_p, mask=is_c, other=0.0).to(tl.float32)
+            ang = clk[:, None] * invf[None, :]
+            cp, sp = tl.cos(ang), tl.sin(ang)
+            kn0, kn1 = kh0 * kw0, kh1 * kw1
+            ky0 = kn0 * cp - kn1 * sp
+            ky1 = kn0 * sp + kn1 * cp
+            dphi = tl.sum(tl.where(mask, (dky1 * ky0 - dky0 * ky1) * invf[None, :], 0.0), axis=1)
+            dclk_k = dclk_k + dphi
+            dkn0 = tl.where(mask, dky0 * cp + dky1 * sp, 0.0)
+            dkn1 = tl.where(mask, -dky0 * sp + dky1 * cp, 0.0)
+            tl.atomic_add(DKW_NV_ptr + (2 * offs_p), tl.sum(dkn0 * kh0, axis=0), mask=is_c)
+            tl.atomic_add(DKW_NV_ptr + (2 * offs_p) + 1, tl.sum(dkn1 * kh1, axis=0), mask=is_c)
+
+        dkh0, dkh1 = dkn0 * kw0, dkn1 * kw1
+        kdot = (tl.sum(dkh0 * kh0 + dkh1 * kh1, axis=1) * (1.0 / D_C))[:, None]
+        tl.store(DKIN_ptr + dk_row, inv_rk * (dkh0 - kh0 * kdot), mask=mask)
+        tl.store(DKIN_ptr + dk_row + 1, inv_rk * (dkh1 - kh1 * kdot), mask=mask)
+        tl.atomic_add(DCLK_ptr + c_off, dclk_k, mask=mask_t)
+
+    @triton.jit
+    def _gqa_dekker_pack_q_bwd_kernel(
+        DQOUT_ptr,
+        QIN_ptr,
+        QW_NOPE_ptr,
+        QW_CHRON_ptr,
+        QW_NV_ptr,
+        CLK_ptr,
+        LAMQ_ptr,
+        LREF_ptr,
+        INVF_ptr,
+        SSMAX_ptr,
+        DQIN_ptr,
+        DQW_NOPE_ptr,
+        DQW_CHRON_ptr,
+        DQW_NV_ptr,
+        DCLK_ptr,
+        DLAMQ_ptr,
+        DSSMAX_ptr,
+        stride_qb,
+        stride_qt,
+        stride_dqb,
+        stride_dqt,
+        stride_qob,
+        stride_qoh,
+        stride_qot,
+        T,
+        s_bf16,
+        z_scale,
+        scale_q,
+        eps,
+        N_NOPE_Q: tl.constexpr,
+        N_VAULT_Q: tl.constexpr,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        D_C: tl.constexpr,
+        P_C: tl.constexpr,
+        P_PAD: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        SPLIT_BF16: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // H_Q
+        hq = pid_bh % H_Q
+        hk = hq // G
+
+        offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        offs_t64 = offs_t.to(tl.int64)
+        mask_t = offs_t < T
+        offs_p = tl.arange(0, P_PAD)
+        is_c = offs_p < P_C
+        mask = mask_t[:, None] & is_c[None, :]
+        p2 = (2 * offs_p)[None, :]
+
+        in_off = hq * D_C + p2
+        q_row = b * stride_qb + offs_t64[:, None] * stride_qt + in_off
+        dq_row = b * stride_dqb + offs_t64[:, None] * stride_dqt + in_off
+        qo_base = b * stride_qob + hq * stride_qoh + offs_t64[:, None] * stride_qot
+        qo_t = b * stride_qob + hq * stride_qoh + offs_t64 * stride_qot
+
+        dqy0 = tl.load(DQOUT_ptr + qo_base + p2, mask=mask, other=0.0).to(tl.float32)
+        dqy1 = tl.load(DQOUT_ptr + qo_base + p2 + 1, mask=mask, other=0.0).to(tl.float32)
+        q0 = tl.load(QIN_ptr + q_row, mask=mask, other=0.0).to(tl.float32)
+        q1 = tl.load(QIN_ptr + q_row + 1, mask=mask, other=0.0).to(tl.float32)
+        inv_rq = tl.rsqrt(tl.sum(q0 * q0 + q1 * q1, axis=1) * (1.0 / D_C) + eps)[:, None]
+        qh0, qh1 = q0 * inv_rq, q1 * inv_rq
+
+        if hq < N_NOPE_Q:
+            qw0 = tl.load(QW_NOPE_ptr + p2, mask=is_c[None, :], other=0.0).to(tl.float32)
+            qw1 = tl.load(QW_NOPE_ptr + p2 + 1, mask=is_c[None, :], other=0.0).to(tl.float32)
+            ssm = tl.load(SSMAX_ptr + hq * T + offs_t64, mask=mask_t, other=1.0).to(tl.float32)[:, None]
+            sc = scale_q * ssm
+            dssm = tl.sum(tl.where(mask, (dqy0 * qh0 * qw0 + dqy1 * qh1 * qw1) * scale_q, 0.0), axis=1)
+            tl.atomic_add(DSSMAX_ptr + hq * T + offs_t64, dssm, mask=mask_t)
+            dqn0 = tl.where(mask, dqy0 * sc, 0.0)
+            dqn1 = tl.where(mask, dqy1 * sc, 0.0)
+            tl.atomic_add(DQW_NOPE_ptr + (2 * offs_p), tl.sum(dqn0 * qh0, axis=0), mask=is_c)
+            tl.atomic_add(DQW_NOPE_ptr + (2 * offs_p) + 1, tl.sum(dqn1 * qh1, axis=0), mask=is_c)
+            dqh0, dqh1 = dqn0 * qw0, dqn1 * qw1
+            qdot = (tl.sum(dqh0 * qh0 + dqh1 * qh1, axis=1) * (1.0 / D_C))[:, None]
+            tl.store(DQIN_ptr + dq_row, inv_rq * (dqh0 - qh0 * qdot), mask=mask)
+            tl.store(DQIN_ptr + dq_row + 1, inv_rq * (dqh1 - qh1 * qdot), mask=mask)
+        else:
+            c_off = (b * H_KV + hk) * T + offs_t64
+            clk = tl.load(CLK_ptr + c_off, mask=mask_t, other=0.0).to(tl.float32)
+            dclk_q = tl.zeros([BLOCK_T], dtype=tl.float32)
+            if hq < N_VAULT_Q:
+                qw0 = tl.load(QW_CHRON_ptr + p2, mask=is_c[None, :], other=0.0).to(tl.float32)
+                qw1 = tl.load(QW_CHRON_ptr + p2 + 1, mask=is_c[None, :], other=0.0).to(tl.float32)
+                ssm = tl.load(SSMAX_ptr + hq * T + offs_t64, mask=mask_t, other=1.0).to(tl.float32)[:, None]
+                sc = scale_q * ssm
+                dssm = tl.sum(tl.where(mask, (dqy0 * qh0 * qw0 + dqy1 * qh1 * qw1) * scale_q, 0.0), axis=1)
+                tl.atomic_add(DSSMAX_ptr + hq * T + offs_t64, dssm, mask=mask_t)
+                dqn0 = tl.where(mask, dqy0 * sc, 0.0)
+                dqn1 = tl.where(mask, dqy1 * sc, 0.0)
+                tl.atomic_add(DQW_CHRON_ptr + (2 * offs_p), tl.sum(dqn0 * qh0, axis=0), mask=is_c)
+                tl.atomic_add(DQW_CHRON_ptr + (2 * offs_p) + 1, tl.sum(dqn1 * qh1, axis=0), mask=is_c)
+            else:
+                qw0 = tl.load(QW_NV_ptr + p2, mask=is_c[None, :], other=0.0).to(tl.float32)
+                qw1 = tl.load(QW_NV_ptr + p2 + 1, mask=is_c[None, :], other=0.0).to(tl.float32)
+                invf = tl.load(INVF_ptr + offs_p, mask=is_c, other=0.0).to(tl.float32)
+                ang = clk[:, None] * invf[None, :]
+                cp, sp = tl.cos(ang), tl.sin(ang)
+                qn0, qn1 = qh0 * qw0, qh1 * qw1
+                qy0 = (qn0 * cp - qn1 * sp) * scale_q
+                qy1 = (qn0 * sp + qn1 * cp) * scale_q
+                dphi = tl.sum(tl.where(mask, (dqy1 * qy0 - dqy0 * qy1) * invf[None, :], 0.0), axis=1)
+                dclk_q = dclk_q + dphi
+                dqn0 = tl.where(mask, (dqy0 * cp + dqy1 * sp) * scale_q, 0.0)
+                dqn1 = tl.where(mask, (-dqy0 * sp + dqy1 * cp) * scale_q, 0.0)
+                tl.atomic_add(DQW_NV_ptr + (2 * offs_p), tl.sum(dqn0 * qh0, axis=0), mask=is_c)
+                tl.atomic_add(DQW_NV_ptr + (2 * offs_p) + 1, tl.sum(dqn1 * qh1, axis=0), mask=is_c)
+
+            dqh0, dqh1 = dqn0 * qw0, dqn1 * qw1
+            qdot = (tl.sum(dqh0 * qh0 + dqh1 * qh1, axis=1) * (1.0 / D_C))[:, None]
+            tl.store(DQIN_ptr + dq_row, inv_rq * (dqh0 - qh0 * qdot), mask=mask)
+            tl.store(DQIN_ptr + dq_row + 1, inv_rq * (dqh1 - qh1 * qdot), mask=mask)
+
+            # Dekker tail backward wrt (lam_q, clk): q_tail = [-r_eff*zk, r_h*s, q2_detached, r_h*s]
+            lam_q = tl.load(LAMQ_ptr + b * H_Q + hq).to(tl.float32)
+            lref = tl.load(LREF_ptr + hk).to(tl.float32)
+            lref_s = tl.maximum(lref, 1e-12)
+            r_h = lam_q / lref_s
+            if SPLIT_BF16:
+                r_eff_val = (r_h * s_bf16).to(tl.bfloat16).to(tl.float32) / s_bf16
+            else:
+                r_eff_val = r_h
+
+            dq0 = tl.load(DQOUT_ptr + qo_t + D_C + 0, mask=mask_t, other=0.0).to(tl.float32)
+            dq1 = tl.load(DQOUT_ptr + qo_t + D_C + 1, mask=mask_t, other=0.0).to(tl.float32)
+            dq3 = tl.load(DQOUT_ptr + qo_t + D_C + 3, mask=mask_t, other=0.0).to(tl.float32)
+
+            # d(-r_eff * (lref * clk * z_scale)) / dclk = -r_eff_val * lref * z_scale
+            dclk_q = dclk_q - dq0 * (r_eff_val * lref * z_scale)
+            tl.atomic_add(DCLK_ptr + c_off, dclk_q, mask=mask_t)
+
+            # d(-r_eff * zk)/dlam_q = -clk * z_scale; d(r_h * s_bf16)/dlam_q = s_bf16 / lref_s
+            dlam_t = tl.where(mask_t, -dq0 * (clk * z_scale) + (dq1 + dq3) * (s_bf16 / lref_s), 0.0)
+            tl.atomic_add(DLAMQ_ptr + b * H_Q + hq, tl.sum(dlam_t, axis=0))
+
+
+def _can_use_triton_gqa(q_in: torch.Tensor, d_head: int) -> bool:
+    return bool(HAS_TRITON and q_in.is_cuda and d_head in (64, 128))
+
+
+@torch.library.custom_op("kairos_lm::gqa_dekker_pack", mutates_args=())
+def _gqa_dekker_pack_op(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    qw_nope: torch.Tensor,
+    qw_chron: torch.Tensor,
+    qw_nv: torch.Tensor,
+    kw_vault: torch.Tensor,
+    kw_nv: torch.Tensor,
+    clock_kv: torch.Tensor,
+    lam_q: torch.Tensor,
+    lam_ref_kv: torch.Tensor,
+    inv_freq: torch.Tensor,
+    ssmax_vault: torch.Tensor,
+    n_nope_q: int,
+    n_vault_kv: int,
+    n_q_heads: int,
+    n_kv_heads: int,
+    d_head: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    split_bf16 = q_in.dtype == torch.bfloat16
+    if not _can_use_triton_gqa(q_in, d_head):
+        return _pytorch_gqa_dekker_pack_ref(
+            q_in,
+            k_in,
+            qw_nope,
+            qw_chron,
+            qw_nv,
+            kw_vault,
+            kw_nv,
+            clock_kv,
+            lam_q,
+            lam_ref_kv,
+            inv_freq,
+            ssmax_vault,
+            n_nope_q,
+            n_vault_kv,
+            n_q_heads,
+            n_kv_heads,
+            d_head,
+            split_bf16=split_bf16,
+        )
+
+    B, T, _ = q_in.shape
+    d_c = d_head - 4
+    G = n_q_heads // n_kv_heads
+    n_vault_q = n_vault_kv * G
+    p_c = d_c // 2
+    p_pad = 32 if p_c <= 32 else 64
+    block_t = 32 if d_head <= 64 else 16
+    s_bf16 = _S_BF16_MAP[d_head]
+    z_scale = math.sqrt(float(d_head)) / s_bf16
+    scale_q = math.sqrt(float(d_head) / float(d_c))
+
+    clock_c = clock_kv.contiguous()
+    lamq_c = lam_q.contiguous()
+    lref_c = lam_ref_kv.contiguous()
+    invf_c = inv_freq.contiguous()
+    ssm_c = ssmax_vault.contiguous()
+
+    q_out = torch.empty((B, n_q_heads, T, d_head), device=q_in.device, dtype=q_in.dtype)
+    k_out = torch.empty((B, n_kv_heads, T, d_head), device=k_in.device, dtype=k_in.dtype)
+
+    grid_k = (triton.cdiv(T, block_t), B * n_kv_heads)
+    _gqa_dekker_pack_k_fwd_kernel[grid_k](
+        k_in,
+        kw_vault,
+        kw_nv,
+        clock_c,
+        lref_c,
+        invf_c,
+        k_out,
+        k_in.stride(0),
+        k_in.stride(1),
+        k_out.stride(0),
+        k_out.stride(1),
+        k_out.stride(2),
+        T,
+        s_bf16,
+        z_scale,
+        1e-6,
+        N_VAULT_KV=n_vault_kv,
+        H_KV=n_kv_heads,
+        D_HEAD=d_head,
+        D_C=d_c,
+        P_C=p_c,
+        P_PAD=p_pad,
+        BLOCK_T=block_t,
+        SPLIT_BF16=split_bf16,
+        num_warps=4,
+    )
+    grid_q = (triton.cdiv(T, block_t), B * n_q_heads)
+    _gqa_dekker_pack_q_fwd_kernel[grid_q](
+        q_in,
+        qw_nope,
+        qw_chron,
+        qw_nv,
+        clock_c,
+        lamq_c,
+        lref_c,
+        invf_c,
+        ssm_c,
+        q_out,
+        q_in.stride(0),
+        q_in.stride(1),
+        q_out.stride(0),
+        q_out.stride(1),
+        q_out.stride(2),
+        T,
+        s_bf16,
+        z_scale,
+        scale_q,
+        1e-6,
+        N_NOPE_Q=n_nope_q,
+        N_VAULT_Q=n_vault_q,
+        H_Q=n_q_heads,
+        H_KV=n_kv_heads,
+        G=G,
+        D_HEAD=d_head,
+        D_C=d_c,
+        P_C=p_c,
+        P_PAD=p_pad,
+        BLOCK_T=block_t,
+        SPLIT_BF16=split_bf16,
+        num_warps=4,
+    )
+    return q_out, k_out
+
+
+@_gqa_dekker_pack_op.register_fake
+def _gqa_dekker_pack_fake(
+    q_in,
+    k_in,
+    qw_nope,
+    qw_chron,
+    qw_nv,
+    kw_vault,
+    kw_nv,
+    clock_kv,
+    lam_q,
+    lam_ref_kv,
+    inv_freq,
+    ssmax_vault,
+    n_nope_q: int,
+    n_vault_kv: int,
+    n_q_heads: int,
+    n_kv_heads: int,
+    d_head: int,
+):
+    B, T, _ = q_in.shape
+    return (
+        q_in.new_empty((B, n_q_heads, T, d_head)),
+        k_in.new_empty((B, n_kv_heads, T, d_head)),
+    )
+
+
+@torch.library.custom_op("kairos_lm::gqa_dekker_pack_bwd", mutates_args=())
+def _gqa_dekker_pack_bwd_op(
+    dq_out: torch.Tensor,
+    dk_out: torch.Tensor,
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    qw_nope: torch.Tensor,
+    qw_chron: torch.Tensor,
+    qw_nv: torch.Tensor,
+    kw_vault: torch.Tensor,
+    kw_nv: torch.Tensor,
+    clock_kv: torch.Tensor,
+    lam_q: torch.Tensor,
+    lam_ref_kv: torch.Tensor,
+    inv_freq: torch.Tensor,
+    ssmax_vault: torch.Tensor,
+    n_nope_q: int,
+    n_vault_kv: int,
+    n_q_heads: int,
+    n_kv_heads: int,
+    d_head: int,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    split_bf16 = q_in.dtype == torch.bfloat16
+    if not _can_use_triton_gqa(q_in, d_head):
+        with torch.enable_grad():
+            t_in = [
+                q_in.detach().requires_grad_(True),
+                k_in.detach().requires_grad_(True),
+                qw_nope.detach().requires_grad_(True),
+                qw_chron.detach().requires_grad_(True),
+                qw_nv.detach().requires_grad_(True),
+                kw_vault.detach().requires_grad_(True),
+                kw_nv.detach().requires_grad_(True),
+                clock_kv.detach().requires_grad_(True),
+                lam_q.detach().requires_grad_(True),
+                ssmax_vault.detach().requires_grad_(True),
+            ]
+            qf, kf = _pytorch_gqa_dekker_pack_ref(
+                t_in[0],
+                t_in[1],
+                t_in[2],
+                t_in[3],
+                t_in[4],
+                t_in[5],
+                t_in[6],
+                t_in[7],
+                t_in[8],
+                lam_ref_kv.detach(),
+                inv_freq.detach(),
+                t_in[9],
+                n_nope_q,
+                n_vault_kv,
+                n_q_heads,
+                n_kv_heads,
+                d_head,
+                split_bf16=split_bf16,
+            )
+            grads = torch.autograd.grad(
+                (qf, kf),
+                t_in,
+                grad_outputs=(dq_out, dk_out),
+                allow_unused=True,
+            )
+        return tuple(
+            (g if g is not None else torch.zeros_like(orig))
+            for g, orig in zip(grads, [q_in, k_in, qw_nope, qw_chron, qw_nv, kw_vault, kw_nv, clock_kv, lam_q, ssmax_vault])
+        )
+
+    B, T, _ = q_in.shape
+    d_c = d_head - 4
+    G = n_q_heads // n_kv_heads
+    n_vault_q = n_vault_kv * G
+    p_c = d_c // 2
+    p_pad = 32 if p_c <= 32 else 64
+    block_t = 32 if d_head <= 64 else 16
+    s_bf16 = _S_BF16_MAP[d_head]
+    z_scale = math.sqrt(float(d_head)) / s_bf16
+    scale_q = math.sqrt(float(d_head) / float(d_c))
+
+    dqo_c = dq_out.contiguous()
+    dko_c = dk_out.contiguous()
+    clock_c = clock_kv.contiguous()
+    lamq_c = lam_q.contiguous()
+    lref_c = lam_ref_kv.contiguous()
+    invf_c = inv_freq.contiguous()
+    ssm_c = ssmax_vault.contiguous()
+
+    dq_in = torch.empty(q_in.shape, device=q_in.device, dtype=q_in.dtype)
+    dk_in = torch.empty(k_in.shape, device=k_in.device, dtype=k_in.dtype)
+    dqw_nope = torch.zeros(qw_nope.shape, device=q_in.device, dtype=torch.float32)
+    dqw_chron = torch.zeros(qw_chron.shape, device=q_in.device, dtype=torch.float32)
+    dqw_nv = torch.zeros(qw_nv.shape, device=q_in.device, dtype=torch.float32)
+    dkw_v = torch.zeros(kw_vault.shape, device=q_in.device, dtype=torch.float32)
+    dkw_nv = torch.zeros(kw_nv.shape, device=q_in.device, dtype=torch.float32)
+    dclock = torch.zeros(clock_c.shape, device=q_in.device, dtype=torch.float32)
+    dlamq = torch.zeros(lamq_c.shape, device=q_in.device, dtype=torch.float32)
+    dssmax = torch.zeros(ssm_c.shape, device=q_in.device, dtype=torch.float32)
+
+    grid_k = (triton.cdiv(T, block_t), B * n_kv_heads)
+    _gqa_dekker_pack_k_bwd_kernel[grid_k](
+        dko_c,
+        k_in,
+        kw_vault,
+        kw_nv,
+        clock_c,
+        lref_c,
+        invf_c,
+        dk_in,
+        dkw_v,
+        dkw_nv,
+        dclock,
+        k_in.stride(0),
+        k_in.stride(1),
+        dk_in.stride(0),
+        dk_in.stride(1),
+        dko_c.stride(0),
+        dko_c.stride(1),
+        dko_c.stride(2),
+        T,
+        z_scale,
+        1e-6,
+        N_VAULT_KV=n_vault_kv,
+        H_KV=n_kv_heads,
+        D_HEAD=d_head,
+        D_C=d_c,
+        P_C=p_c,
+        P_PAD=p_pad,
+        BLOCK_T=block_t,
+        num_warps=4,
+    )
+    grid_q = (triton.cdiv(T, block_t), B * n_q_heads)
+    _gqa_dekker_pack_q_bwd_kernel[grid_q](
+        dqo_c,
+        q_in,
+        qw_nope,
+        qw_chron,
+        qw_nv,
+        clock_c,
+        lamq_c,
+        lref_c,
+        invf_c,
+        ssm_c,
+        dq_in,
+        dqw_nope,
+        dqw_chron,
+        dqw_nv,
+        dclock,
+        dlamq,
+        dssmax,
+        q_in.stride(0),
+        q_in.stride(1),
+        dq_in.stride(0),
+        dq_in.stride(1),
+        dqo_c.stride(0),
+        dqo_c.stride(1),
+        dqo_c.stride(2),
+        T,
+        s_bf16,
+        z_scale,
+        scale_q,
+        1e-6,
+        N_NOPE_Q=n_nope_q,
+        N_VAULT_Q=n_vault_q,
+        H_Q=n_q_heads,
+        H_KV=n_kv_heads,
+        G=G,
+        D_HEAD=d_head,
+        D_C=d_c,
+        P_C=p_c,
+        P_PAD=p_pad,
+        BLOCK_T=block_t,
+        SPLIT_BF16=split_bf16,
+        num_warps=4,
+    )
+    return (
+        dq_in,
+        dk_in,
+        dqw_nope.to(qw_nope.dtype),
+        dqw_chron.to(qw_chron.dtype),
+        dqw_nv.to(qw_nv.dtype),
+        dkw_v.to(kw_vault.dtype),
+        dkw_nv.to(kw_nv.dtype),
+        dclock.to(clock_kv.dtype),
+        dlamq.to(lam_q.dtype),
+        dssmax.to(ssmax_vault.dtype),
+    )
+
+
+@_gqa_dekker_pack_bwd_op.register_fake
+def _gqa_dekker_pack_bwd_fake(
+    dq_out,
+    dk_out,
+    q_in,
+    k_in,
+    qw_nope,
+    qw_chron,
+    qw_nv,
+    kw_vault,
+    kw_nv,
+    clock_kv,
+    lam_q,
+    lam_ref_kv,
+    inv_freq,
+    ssmax_vault,
+    n_nope_q: int,
+    n_vault_kv: int,
+    n_q_heads: int,
+    n_kv_heads: int,
+    d_head: int,
+):
+    return (
+        torch.empty(q_in.shape, device=q_in.device, dtype=q_in.dtype),
+        torch.empty(k_in.shape, device=k_in.device, dtype=k_in.dtype),
+        torch.empty(qw_nope.shape, device=qw_nope.device, dtype=qw_nope.dtype),
+        torch.empty(qw_chron.shape, device=qw_chron.device, dtype=qw_chron.dtype),
+        torch.empty(qw_nv.shape, device=qw_nv.device, dtype=qw_nv.dtype),
+        torch.empty(kw_vault.shape, device=kw_vault.device, dtype=kw_vault.dtype),
+        torch.empty(kw_nv.shape, device=kw_nv.device, dtype=kw_nv.dtype),
+        torch.empty(clock_kv.shape, device=clock_kv.device, dtype=clock_kv.dtype),
+        torch.empty(lam_q.shape, device=lam_q.device, dtype=lam_q.dtype),
+        torch.empty(ssmax_vault.shape, device=ssmax_vault.device, dtype=ssmax_vault.dtype),
+    )
+
+
+def _setup_gqa_ctx(ctx, inputs, output):
+    (
+        q_in,
+        k_in,
+        qw_nope,
+        qw_chron,
+        qw_nv,
+        kw_vault,
+        kw_nv,
+        clock_kv,
+        lam_q,
+        lam_ref_kv,
+        inv_freq,
+        ssmax_vault,
+        n_nope_q,
+        n_vault_kv,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+    ) = inputs
+    ctx.save_for_backward(
+        q_in, k_in, qw_nope, qw_chron, qw_nv, kw_vault, kw_nv, clock_kv, lam_q, lam_ref_kv, inv_freq, ssmax_vault
+    )
+    ctx.meta = (n_nope_q, n_vault_kv, n_q_heads, n_kv_heads, d_head)
+
+
+def _backward_gqa(ctx, dq_out, dk_out):
+    q_in, k_in, qw_nope, qw_chron, qw_nv, kw_vault, kw_nv, clock_kv, lam_q, lam_ref_kv, inv_freq, ssmax_vault = (
+        ctx.saved_tensors
+    )
+    n_nope_q, n_vault_kv, n_q_heads, n_kv_heads, d_head = ctx.meta
+    dq_in, dk_in, dqw_n, dqw_c, dqw_nv, dkw_v, dkw_nv, dclk, dlamq, dssm = _gqa_dekker_pack_bwd_op(
+        dq_out,
+        dk_out,
+        q_in,
+        k_in,
+        qw_nope,
+        qw_chron,
+        qw_nv,
+        kw_vault,
+        kw_nv,
+        clock_kv,
+        lam_q,
+        lam_ref_kv,
+        inv_freq,
+        ssmax_vault,
+        n_nope_q,
+        n_vault_kv,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+    )
+    return (dq_in, dk_in, dqw_n, dqw_c, dqw_nv, dkw_v, dkw_nv, dclk, dlamq, None, None, dssm, None, None, None, None, None)
+
+
+_gqa_dekker_pack_op.register_autograd(_backward_gqa, setup_context=_setup_gqa_ctx)
+
+
+def kairos_gqa_dekker_pack(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    qw_nope: torch.Tensor,
+    qw_chron: torch.Tensor,
+    qw_nv: torch.Tensor,
+    kw_vault: torch.Tensor,
+    kw_nv: torch.Tensor,
+    clock_kv: torch.Tensor,
+    lam_q: torch.Tensor,
+    lam_ref_kv: torch.Tensor,
+    inv_freq: torch.Tensor,
+    ssmax_vault: torch.Tensor,
+    *,
+    n_nope_q: int,
+    n_vault_kv: int,
+    n_q_heads: int,
+    n_kv_heads: int,
+    d_head: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused GQA Dekker QK packer (`0` Dynamo breaks, exact fp32 GPU/CPU parity, `d_head in {64, 128}`)."""
+    if not _can_use_triton_gqa(q_in, d_head):
+        return _pytorch_gqa_dekker_pack_ref(
+            q_in,
+            k_in,
+            qw_nope,
+            qw_chron,
+            qw_nv,
+            kw_vault,
+            kw_nv,
+            clock_kv,
+            lam_q,
+            lam_ref_kv,
+            inv_freq,
+            ssmax_vault,
+            n_nope_q,
+            n_vault_kv,
+            n_q_heads,
+            n_kv_heads,
+            d_head,
+            split_bf16=(q_in.dtype == torch.bfloat16),
+        )
+    return _gqa_dekker_pack_op(
+        q_in,
+        k_in,
+        qw_nope,
+        qw_chron,
+        qw_nv,
+        kw_vault,
+        kw_nv,
+        clock_kv,
+        lam_q,
+        lam_ref_kv,
+        inv_freq,
+        ssmax_vault,
+        n_nope_q,
+        n_vault_kv,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+    )
