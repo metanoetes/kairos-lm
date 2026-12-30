@@ -84,5 +84,31 @@ Testing **`kairos_v041`** (`kairos_v031_b1` + B2 complex binding + `V_0` value r
    - *(Correction: `kairos_v03` explicitly initialized `nn.Conv1d` to `N(0, 0.02)` and `bias = 0` at `kairos_lm/model.py:354-363` — bit-identical to `VaultShiftConv4`; conv init was NOT the cause!)*
    - `kairos_v041` also falsified the `L0–L1` VF hypothesis (`D1a 16k` stayed `+0.90` / `36.7%` even with `L0–L1` VF restored).
    - **Exact mechanism:** `v031 / v031_b1 / v041` slowed Chronicle (`g × λ = 0.00036–0.00078`, only `-0.37` to `-0.80` nats across `T_train = 1,024`) while leaving `Chronicle (h=2)` **exempt** from Vault-Forcing. On the `30%` VF batches, Chronicle stole the `1k` induction circuit from `λ = 0` Pure-NoPE (`h=0,1`) (`BIG−ALL` `max_dist_w` and `ssmax_s` inverted above Pure-NoPE in `v031`/`v041`), then died exponentially at `4k–16k`! Simultaneously, `0.00036–0.00067` was too gentle to overcome `5:1` stale write multiplicity on `KV 16k`. In `v0.3`, hot Chronicle (`g × λ = 0.00175`, `-1.79` nats = `83%` attenuation at `1k`) accidentally self-ejected from `1k` induction and provided `+4.1`–`+14` nats latest-over-stale margin!
-   - **Exact 0-param fix (`Kairos v0.4.2`):** (1) **Detached Chronicle VF** on `h=2` (`max(6·λ_ch, 4.0 / T_train).detach()`); (2) **Depth-Stratified B1 Torque-EMA** (even layers `[5e-4, 3e-3]` `init 1.2e-3` for `KV latest > stale`, odd layers `[1e-4, 8e-4]` `init 3e-4` for `16k` narrative memory) + **static `τ` on Chronicle (`s_chron = 0`)**; (3) standalone fused Triton `triton_vault_shift_b2` to reclaim `-22.8k tok/s`.
+   - **Exact 0-param fix (`Kairos v0.4.2`):** (1) **Detached Chronicle VF** on `h=2` (`max(6·λ_ch, 4.0 / T_train).detach()`); (2) **Depth-Stratified B1 Torque-EMA** (even layers `[5e-4, 3e-3]` `init 1.2e-3`, odd layers `[1e-4, 8e-4]` `init 3e-4`) + **static `τ` on Chronicle (`s_chron = 0`)**; (3) Inductor-fused head-local `2+2` `bf16` B2 binding on contiguous `[qk_vault]`.
+
+---
+
+## 4. `Kairos v0.4.2` Flagship Lock (`results/p0_v042_124m_seed0.json`, `$2.10`) + Step-0 Causal Knockout Proof (`results/p0_v042_preflight_h100.json`)
+
+### Step-0 Zero-Retrain Knockout Proof (`v0.3` vs. `v041`, `$0.04`)
+| Saved Checkpoint | Head Knockout (`L2–L11`) | `D1a 1k` (`rawB`) | `D1a 4k` (`rawB`) | `D1a 16k` (`rawB`) |
+|---|---|---:|---:|---:|
+| **`kairos_v03_softmax`** | Intact | `+9.66` (`100%`) | `+8.93` (`100%`) | `+6.81` (`100%`) |
+| **`kairos_v03_softmax`** | **Mute Chronicle `h=2`** | **`+8.82` (`100%`)** | **`+8.52` (`100%`)** | **`+8.10` (`100%`!)** |
+| **`kairos_v03_softmax`** | Mute Pure-NoPE `h=0,1` | `+1.43` (`68%`) | `+1.27` (`60%`) | `+0.37` (`16%`) |
+| **`kairos_v041`** | Intact | `+9.39` (`100%`) | `+3.75` (`89%`) | `+0.90` (`37%`) |
+| **`kairos_v041`** | **Mute Chronicle `h=2`** | **`+2.85` (`81%`, `-70%`!)** | `+1.75` (`59%`) | **`+1.27` (`48%`↑)** |
+| **`kairos_v041`** | **Mute Pure-NoPE `h=0,1`** | **`+3.61` (`95%`!)** | `+1.31` (`45%`) | **`+0.00` (`0%`!)** |
+
+### `Kairos v0.4.2` Final Scorecard (`123.89M`, `7,630` steps, `Seed 0`, `0` NaNs, `$2.10`)
+- **`D1a 16k` RAW `dCF = +8.12` nats (`10.91 → 10.38 → 9.61 → 8.56 → 8.12`, `98.4%` raw / `99.2%` cal-neutral)** — **NEW ALL-TIME RECORD** (`+1.31` nats over `v0.3`, **`9.0×`** over `v041`!)
+- **`Python All = 1.5852`** (`ind8 = 2.7275`, `ind12 = 2.8269`) — **NEW ALL-TIME RECORD** (`-0.013` vs `v0.3`, `-0.026` vs equal-step RoPE!)
+- **`D2b` `distant_only_bigram = +0.4255` (`2.5356` NLL)** & **`distant_only_rare_unigram = +0.3466`** — **NEW ALL-TIME RECORDS**
+- **`FineWeb 5M = 3.4526`** (`-0.0309` vs `RoPE@7630`, `-0.0138` vs `RoPE@8200`) · **`WT-103 = 58.30`** · **`LAMBADA = 17.39% / 144.16` PPL** (`-25.9` PPL vs `RoPE@7630`)
+- **`16kQ4` RAW `= 3.3280`** (`tr2k = +0.0569`, `t = +4.75`) · **`nvDistMass = 0.00399`** (`-73%` vs `v0.3`) · **`true_swa_nonvault(W=2048) = +0.00010` nats** (`4.29×` lossless serving KV: `77.31 → 18.02 GB`)
+- **Chronicle X-ray (`10/10` alive in dead-zoned sweet spot):** `g_chron = 0.26–0.46` (pausing on ~65% of filler tokens!), clean alternating `lam_chron` (`even = 0.0015–0.0022`, `odd = 0.0004–0.0006`).
+- **KV `16k`:** `46.9%` all-time highest total recall (`12.5%` latest, `34.4%` stale, `6.2%` untouched — vs `RoPE+SSMax` `0.0% / 0.0%` raw & `1.6% / 0.0%` YaRN). Stale polarity stayed inverted solely because B1 Torque-EMA paused so effectively (`g ≈ 0.35`) that `0.35 × 0.0019 = 0.00067` was still `2.6×` gentler in token space than `v0.3`'s `0.00175` against `+8.12`-nat Pure-NoPE `5:1` stale writes.
+- **Speed:** `375.8k / 300.4k / 196.1k` tok/s (`1,490s` train — only `+3.5%` end-to-end wall time over `v031_b1`).
+- **Verdict:** **`Kairos v0.4.2` is LOCKED as our `124M` flagship** — ready for 3-seed confirmation and **`350M` (`16:4` GQA, `T=4,096`, `Muon + WSD`)** scaling.
+
 
