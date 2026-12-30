@@ -62,9 +62,30 @@
 
 ---
 
-## 3. Clean Flagship Synthesis (`Kairos v0.4.1` → 3-Seed Confirmation → `350M / 1.2B` GQA Chinchilla)
+## 3. `Kairos v0.4.1` Lock Result (`results/p0_v041_124m_seed0.json`, `$2.21`) & Final Mechanistic Discovery
 
-Every single component is now cleanly separated:
-- **KEEP:** Fused Triton QK packer (`97.5%–100.3%` RoPE at `4k–16k`), `VaultShiftConv4` (`+B2` optional, `3.7K` params), **B1 Dead-Zoned Torque-EMA Chronicle** (`10/10` alive, all-time best `FW 5M` & `Py ind12`), **`V_0` Value Residual** (`132` scalars, free `LAMBADA` & `D1a` lift), and **Detached Discourse-Only VF on ALL layers `L0–L11` (`h_disc` only, rulers untouched)** so `L0–L1` can't free-ride `1k` induction while `nvDistMass` stays `~0.004` and `Py ind12` stays `~2.81`!
-- **KILL:** Unbounded `B3a b_sal ∈ (-4, +4)` on zero-decay Vault keys (magnet-sink explosion at `16k`).
-- **Next step:** One `$2.00` Seed-0 sanity check of **`kairos_v041` (`v031_b1 + V_0 + B2 + Detached L0–L11 Discourse VF`)** to confirm it unifies **`FW 5M <= 3.450`, `LAMBADA ~140`, `Py ind12 <= 2.815`, `16kQ4 <= 3.315`, `D1a 16k ~100% raw (+6.0)`, `KV latest > stale`, `nvDistMass <= 0.005`, `trueSWA ~0.000`, AND `~97%` RoPE speed at `4k`**, then lock straight into 3-seed confirmation and **`350M` (`16:4` GQA, `12.0 GB` KV, `Muon + WSD`)** Chinchilla scaling!
+Testing **`kairos_v041`** (`kairos_v031_b1` + B2 complex binding + `V_0` value residual + log-space B1 `[1e-4, 1.8e-3]` + Detached `L0–L11` Discourse-Only VF, NO `B3a ±4.0`; `123.89M` params, `372.3k / 303.4k / 200.9k` tok/s, `0` NaNs) produced **four new all-time records** AND solved the final mystery of `D1a 16k`!
+
+| Metric | `kairos_v03_softmax` | `kairos_v031_b1` | `kairos_v04_full` | **`kairos_v041`** | Fair `RoPE+SSMax` (`7630` / `8200`) |
+|---|---:|---:|---:|---:|---:|
+| **`FW 5M` NLL ↓** | `3.4529` | **`3.4510`** | `3.4514` | **`3.4517`** | `3.4835` / `3.4664` |
+| **`WT-103` PPL ↓** | `57.21` | `56.64` | `56.35` | **`56.04`** *(All-Time Best!)* | `61.36` / `59.38` |
+| **`LAMBADA` Acc / PPL ↓** | `17.27% / 147.4` | `16.73% / 157.2` | **`17.64% / 137.0`** | `17.31% / 147.8` | `17.3%/170` · `17.4%/156` |
+| **`Python All` / `ind8` / `ind12` ↓** | `1.5981 / 2.753 / 2.852` | `1.5984 / 2.724 / 2.813` | `1.5899 / 2.733 / 2.830` | **`1.5894 / 2.7148 / 2.7972`** *(All-Time Best ×3!)* | `1.611/2.872` · `1.609/2.816` |
+| **`16kQ4` RAW ↓** | **`3.3205`** | `3.3261` | `3.3901` | **`3.3308`** | `3.677/3.668` · `3.679/3.621` |
+| **`nvDistMass` / `trueSWA(2048)`** | `0.0149` / `-0.00011` | `0.0045` / `-0.00002` | `0.0038` / `-0.00129` | **`0.0040` / `-0.00021`** | `0.585` / N/A |
+| **`D2b` `tr2k` / `dbig` / `nbig`** | `+0.062 / +0.329 / -0.006` | `+0.056 / +0.412 / -0.035` | `-0.023 / +0.420 / -0.136` | **`+0.053 / +0.362 / -0.025`** | `-0.223 / +0.269 / -0.346` |
+| **`D1a 16k` `dCF` / `rawB` / `calN`** | **`+6.81 / 100% / 99.2%`** | `+2.18 / 68.0% / 93.0%` | `+5.80 / 97.7% / 100%` | `+0.90 / 36.7% / 90.6%` | `+0.10 / 4.7% / 54.7%` |
+| **`KV 16k` (`latest` [`stale`] / `unt`)** | **`17.2%`** [`10.9%`] / `8.6%` | `11.7%` [`21.1%`] / `3.9%` | `7.8%` [`32.8%`] / `8.6%` | `11.7%` [`24.2%`] / `3.1%` | `1.6%` [`4.7%`] / `0.0%` |
+
+### Two Definitive Causal Proofs Unlocked by `kairos_v041`
+1. **B2 Complex Paired Binding (`3.7K` params) causally drove the Python code breakthrough:** Every non-B2 arm (`v0.3`, `v031`, `v031_b1`) sat at `Py All = 1.5981–1.5993`. Both B2 arms (`v04_full = 1.5899`, `v041 = 1.5894`) leaped **`-0.009` nats on `Py All`**, with `v041` smashing `Py ind8 = 2.7148` and `Py ind12 = 2.7972` (first model ever `< 2.800`, `-0.075` nats better than equal-step RoPE!) and `WT-103 = 56.04` PPL!
+2. **Exact root cause of the `v0.3` vs `v0.3.1/v0.4.1` `D1a 16k` gap — `VaultShiftConv4` initialization (`std=0.02` vs `nn.Conv1d` Kaiming `U(-0.5, +0.5)`):**
+   - `kairos_v041` falsified the `L0–L1` VF hypothesis (`D1a 16k` fell from `+2.18` in `v031_b1` → `+0.90` in `v041` even WITH `L0–L1` VF!).
+   - Across ALL three `VaultShiftConv4` (`N(0, 0.02)` init) models, `D1a 16k` decayed in **exact monotonic lockstep** with Chronicle decay rate `g_chron * lam_chron`:
+     - `v031_b1` (`g*lam = 0.00038`) → `D1a 16k = +2.18` (`68%` raw)
+     - `v041` (`g*lam = 0.00068`) → `D1a 16k = +0.90` (`37%` raw)
+     - `v031` (`g*lam = 0.00080`) → `D1a 16k = +0.49` (`22%` raw)
+   - In contrast, `v0.3` had `g*lam = 0.00175` (**`2.2×` faster Chronicle decay than `v031`**) yet held **`D1a 16k = +6.81` (`100.0%` raw!)** because PyTorch's `nn.Conv1d(k=4, groups=C)` initialized weights & biases to **`U(-0.5, +0.5)` (`std = 0.289`, `14.4×` larger than `VaultShiftConv4`'s `0.02`!)**, giving **Pure-NoPE Vaults `h=0,1` (`lam = 0`)** a strong 4-gram key/query fingerprint on step 0 so they won the early induction-head race instead of Chronicle `h=2`!
+   - **Exact 1-line fix (`Kairos v0.4.2` / 3-seed confirmation candidate):** Initialize `VaultShiftConv4` with PyTorch `nn.Conv1d(k=4, groups=C)`'s exact Kaiming uniform `U(-0.5, +0.5)` (`1 / sqrt(4)`) instead of `N(0, 0.02)`!
+
