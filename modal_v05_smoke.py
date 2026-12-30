@@ -146,10 +146,11 @@ def _bench_train_350m(arch: str, arb_mode: str = "none", seq_len: int = 4096, ba
     torch.cuda.synchronize()
     fb_tps = round((batch_size * seq_len * n_fb) / max(1e-6, time.perf_counter() - t_fb0), 1)
 
-    # 2. Full end-to-end training step throughput (fwd + bwd + clip + batched Muon-Kairos + zero-sync Norm-Aware Clip)
+    # 2. Full end-to-end training step throughput (fwd + bwd + clip + batched Muon-Kairos + clip every 8 steps)
     losses = []
     t0 = time.perf_counter()
-    n_iters = 15
+    n_iters = 16
+    clip_st = {"max_logit_bound": 0.0, "n_clipped": 0}
     for st in range(1, n_iters + 1):
         lr_sc, vf_p = wsd_lr_and_vf_prob(st, 20, base_vf_prob=0.30)  # exercises live WSD VF anneal 0.30 -> 0.0!
         opt.set_lr_scale(lr_sc)
@@ -160,7 +161,8 @@ def _bench_train_350m(arch: str, arb_mode: str = "none", seq_len: int = 4096, ba
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        clip_st = apply_norm_aware_logit_clip_(model, max_seq_len=seq_len, tau_clip=80.0, return_stats=(st == n_iters))
+        if (st % 8 == 0) or (st == n_iters):
+            clip_st = apply_norm_aware_logit_clip_(model, max_seq_len=seq_len, tau_clip=80.0, return_stats=(st == n_iters))
         if st in (1, n_iters):
             lv = float(loss.item())
             assert math.isfinite(lv), f"NaN loss on {arch} step {st}"
@@ -190,6 +192,7 @@ def _bench_train_350m(arch: str, arb_mode: str = "none", seq_len: int = 4096, ba
         flush=True,
     )
     del comp, model, opt
+    torch._dynamo.reset()
     torch.cuda.empty_cache()
     return out
 
@@ -200,10 +203,12 @@ def _bench_1p2b_cudagraph_decode(
 ) -> Dict[str, Any]:
     from kairos_lm.v05_gqa import KairosV05LM, preset_v05_config
 
-    cfg = preset_v05_config("1.2b", arch=arch, chron_decay="linear", arb_mode="delta_consult" if arch == "kairos_v05" else "none")
+    cfg = preset_v05_config(
+        "1.2b", arch=arch, chron_decay="linear", arb_mode="gqa_tdiff" if arch == "kairos_v05" else "none"
+    )
     model = KairosV05LM(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
     for name, p in model.named_parameters():
-        if p.ndim < 2 or any(k in name for k in ("clock", "chron", "ssmax", "delta_consult", "v_res", "norm", "bias")):
+        if p.ndim < 2 or any(k in name for k in ("clock", "chron", "ssmax", "delta_consult", "tdiff", "v_res", "norm", "bias")):
             p.data = p.data.float()
 
     torch.cuda.reset_peak_memory_stats()
@@ -217,6 +222,7 @@ def _bench_1p2b_cudagraph_decode(
         if "k_vault_tail" in lcache:
             lcache["k_vault_tail"].normal_(0.0, 0.02)
             lcache["k_vault_fp8"].view(torch.uint8).random_(0, 64)
+            lcache["k_vault_fp8"][..., 124:].zero_()
             lcache["v_vault_fp8"].view(torch.uint8).random_(0, 64)
             lcache["k_vault_scale"].fill_(0.05)
             lcache["v_vault_scale"].fill_(0.05)
@@ -228,24 +234,32 @@ def _bench_1p2b_cudagraph_decode(
 
     static_tok = torch.randint(0, cfg.vocab_size, (batch_size, 1), device="cuda")
     pos_dev = torch.tensor([kv_len], device="cuda", dtype=torch.int64)
+    fixed_vlen = kv_len + 1
 
-    def _step() -> torch.Tensor:
+    # Fair symmetric Inductor fusion + outer CUDAGraph capture on BOTH Kairos v0.5.1 and RoPE GQA!
+    def _step_raw(tok: torch.Tensor, pos_t: torch.Tensor) -> torch.Tensor:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             return model.forward_decode_step(
-                static_tok, cache, pos_tensor=pos_dev, fixed_vault_len=kv_len + 1, use_splitk_decode=True
+                tok, cache, pos_tensor=pos_t, fixed_vault_len=fixed_vlen, use_splitk_decode=True
             )
+
+    comp_step = torch.compile(_step_raw, mode="default")
+    # Compile on default stream first (required before stream capture), then warmup on capture stream
+    _ = comp_step(static_tok, pos_dev)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
 
     s_warm = torch.cuda.Stream()
     s_warm.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s_warm):
-        for _ in range(5):
-            _ = _step()
+        for _ in range(3):
+            _ = comp_step(static_tok, pos_dev)
     torch.cuda.current_stream().wait_stream(s_warm)
     torch.cuda.synchronize()
 
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        out_lg = _step()
+        out_lg = comp_step(static_tok, pos_dev)
     torch.cuda.synchronize()
     assert torch.isfinite(out_lg).all()
 
@@ -274,7 +288,8 @@ def _bench_1p2b_cudagraph_decode(
         f"{tok_s:8,.1f} tok/s | peak_vram={peak_gb:5.2f} GB",
         flush=True,
     )
-    del g, cache, model
+    del g, comp_step, cache, model
+    torch._dynamo.reset()
     torch.cuda.empty_cache()
     return res
 
@@ -316,8 +331,8 @@ def _audit_64k_hybrid_fp8_vault() -> Dict[str, float]:
     y_ref = F.scaled_dot_product_attention(q_bf16, k_bf16, v_bf16, is_causal=False, enable_gqa=True)
     y_splitk_bf16 = kairos_gqa_decode_attn(q_bf16, k_bf16, v_bf16)
 
-    # Fused Triton Hybrid 124 FP8 + 4 BF16 (ZERO HBM dequantization buffer!)
-    kf8, ksc, kt = quantize_hybrid_fp8_bf16_k(k_bf16)
+    # Fused Triton Aligned Hybrid 124 FP8 + 4 BF16 (ZERO HBM dequantization buffer, 128B aligned!)
+    kf8, ksc, kt = quantize_hybrid_fp8_bf16_k(k_bf16, pad_to_head=True)
     vf8, vsc = quantize_fp8_v(v_bf16)
     y_hyb_fused = kairos_gqa_decode_attn_fp8_hybrid(q_bf16, kf8, ksc, kt, vf8, vsc)
     y_hyb_ref = F.scaled_dot_product_attention(
@@ -374,9 +389,9 @@ def run_v05_smoke_h100() -> Dict[str, Any]:
     # 2. 64k Hybrid 124 FP8 + 4 BF16 Vault precision proof
     fp8_audit = _audit_64k_hybrid_fp8_vault()
 
-    # 3. Full 350M (16:4 GQA, T=4,096) compiled Muon-Kairos training speed & stability smoke
+    # 3. Full 350M (16:4 GQA, T=4,096) compiled Muon-Kairos flagship (gqa_tdiff!) training speed & stability smoke
     train_350m = {
-        "kairos_v05_dconsult": _bench_train_350m("kairos_v05", arb_mode="delta_consult", seq_len=4096, batch_size=4),
+        "kairos_v05_tdiff": _bench_train_350m("kairos_v05", arb_mode="gqa_tdiff", seq_len=4096, batch_size=4),
         "rope_gqa_v05": _bench_train_350m("rope_gqa_v05", arb_mode="none", seq_len=4096, batch_size=4),
     }
 

@@ -82,26 +82,37 @@ def _shift_conv4_step(
             conj = torch.stack([re * inv_r, im * inv_r], dim=-1).flatten(-2)
             out = out + (conv.alpha_bind.float() * conj).to(x_t.dtype)
     # In-place shift register update (`hist[:, 0] = x_t`, `hist[:, 1] = old hist[:, 0]`, `hist[:, 2] = old hist[:, 1]`)
-    hist[:, 2].copy_(hist[:, 1])
-    hist[:, 1].copy_(hist[:, 0])
+    h0 = hist[:, 0].clone()
+    h1 = hist[:, 1].clone()
+    hist[:, 2].copy_(h1)
+    hist[:, 1].copy_(h0)
     hist[:, 0].copy_(x_t)
     return out
 
 
-def quantize_hybrid_fp8_bf16_k(k_vault: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize Vault `K` (`(B, H, T, d_head)`) to hybrid `d_c FP8 E4M3FN + 4 BF16` Dekker tail (`0` clock loss!)."""
+def quantize_hybrid_fp8_bf16_k(
+    k_vault: torch.Tensor, pad_to_head: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize Vault `K` (`(B, H, T, d_head)`) to hybrid `d_c FP8 E4M3FN + 4 BF16` Dekker tail (`0` clock loss!).
+
+    When `pad_to_head=True`, pads the FP8 content row with 4 zero bytes to `d_head` (`128B` aligned Hopper loads!).
+    """
     d_c = k_vault.shape[-1] - 4
     k_c = k_vault[..., :d_c]
     k_tail = k_vault[..., d_c:].to(torch.bfloat16)
     scale = (k_c.float().abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-8).to(torch.bfloat16)
     k_fp8 = (k_c.float() / scale.float()).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    if pad_to_head:
+        pad = torch.zeros(k_fp8.shape[:-1] + (4,), device=k_fp8.device, dtype=torch.float8_e4m3fn)
+        k_fp8 = torch.cat([k_fp8, pad], dim=-1)
     return k_fp8, scale, k_tail
 
 
 def dequantize_hybrid_fp8_bf16_k(
     k_fp8: torch.Tensor, scale: torch.Tensor, k_tail: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16
 ) -> torch.Tensor:
-    k_c = (k_fp8.to(out_dtype) * scale.to(out_dtype))
+    k_c_dim = k_fp8.shape[-1] - 4 if (k_fp8.shape[-1] % 16 == 0) else k_fp8.shape[-1]
+    k_c = k_fp8[..., :k_c_dim].to(out_dtype) * scale.to(out_dtype)
     return torch.cat([k_c, k_tail.to(out_dtype)], dim=-1)
 
 
@@ -834,10 +845,11 @@ class KairosV05Attention(nn.Module):
             )
 
             if "k_vault_fp8" in layer_cache:
-                kf8_t, ksc_t, kt_t = quantize_hybrid_fp8_bf16_k(k_v_pk)
-                vf8_t, vsc_t = quantize_fp8_v(v_t[:, :1])
                 kf8_buf, ksc_buf, kt_buf = layer_cache["k_vault_fp8"], layer_cache["k_vault_scale"], layer_cache["k_vault_tail"]
                 vf8_buf, vsc_buf = layer_cache["v_vault_fp8"], layer_cache["v_vault_scale"]
+                pad_fp8 = bool(kf8_buf.shape[-1] == Dh)
+                kf8_t, ksc_t, kt_t = quantize_hybrid_fp8_bf16_k(k_v_pk, pad_to_head=pad_fp8)
+                vf8_t, vsc_t = quantize_fp8_v(v_t[:, :1])
                 if pos_tensor is not None:
                     kf8_buf.view(torch.uint8).index_copy_(2, pos_tensor, kf8_t.view(torch.uint8))
                     ksc_buf.index_copy_(2, pos_tensor, ksc_t)
@@ -1330,7 +1342,8 @@ class KairosV05LM(nn.Module):
                 if vault_fp8:
                     entry.update(
                         {
-                            "k_vault_fp8": torch.zeros((batch_size, 1, max_vault_len, Dh - 4), device=device, dtype=torch.float8_e4m3fn),
+                            # 128-byte aligned FP8 content K (cols d_c..Dh-1 zeroed -> vectorized Hopper loads!)
+                            "k_vault_fp8": torch.zeros((batch_size, 1, max_vault_len, Dh), device=device, dtype=torch.float8_e4m3fn),
                             "k_vault_scale": torch.ones((batch_size, 1, max_vault_len, 1), device=device, dtype=torch.bfloat16),
                             "k_vault_tail": torch.zeros((batch_size, 1, max_vault_len, 4), device=device, dtype=torch.bfloat16),
                             "v_vault_fp8": torch.zeros((batch_size, 1, max_vault_len, Dh), device=device, dtype=torch.float8_e4m3fn),
@@ -1356,8 +1369,8 @@ class KairosV05LM(nn.Module):
         fixed_vault_len: Optional[int] = None,
         use_splitk_decode: bool = True,
     ) -> torch.Tensor:
-        """Execute ONE `T=1` streaming / `CUDAGraph` step (`token_ids`: `(B, 1)` -> logits `(B, 1, V)`)."""
-        pos_idx = int(cache["pos"])
+        """Execute ONE `T=1` streaming / `torch.compile` + `CUDAGraph` step (`token_ids`: `(B, 1)` -> logits)."""
+        pos_idx = 0 if (pos_tensor is not None and fixed_vault_len is not None) else int(cache["pos"])
         x = self.tok_emb(token_ids)
         v_0: Optional[torch.Tensor] = None
         for li, blk in enumerate(self.blocks):

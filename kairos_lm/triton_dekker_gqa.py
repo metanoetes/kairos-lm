@@ -1265,6 +1265,7 @@ if HAS_TRITON:
         D_C: tl.constexpr,
         S: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        K_ALIGNED_D: tl.constexpr,
     ):
         """Fused Split-K FlashDecoding directly over `D_C FP8 E4M3 + 4 BF16` Dekker Vault K & `FP8` V (zero dequant HBM!)."""
         pid_s = tl.program_id(0)
@@ -1307,13 +1308,18 @@ if HAS_TRITON:
             mask_n = offs_n < end_n
             offs_n64 = offs_n.to(tl.int64)
 
-            k_sc = tl.load(ks_base + offs_n64 * stride_ksn, mask=mask_n, other=0.0).to(tl.bfloat16)[:, None]
-            k_c = (
-                tl.load(kf_base + offs_n64[:, None] * stride_kfn + offs_d[None, :], mask=(mask_n[:, None] & is_c[None, :]), other=0.0)
-                .to(tl.bfloat16)
-                * k_sc
-            )
-            qk_c = tl.dot(q_c, tl.trans(k_c), out_dtype=tl.float32)
+            k_sc = tl.load(ks_base + offs_n64 * stride_ksn, mask=mask_n, other=0.0).to(tl.float32)
+            if K_ALIGNED_D:
+                # 128-byte aligned vectorized load (cols D_C..D-1 are zero; q_c already zero there!)
+                k_c_raw = tl.load(kf_base + offs_n64[:, None] * stride_kfn + offs_d[None, :], mask=mask_n[:, None], other=0.0).to(tl.bfloat16)
+            else:
+                k_c_raw = tl.load(
+                    kf_base + offs_n64[:, None] * stride_kfn + offs_d[None, :],
+                    mask=(mask_n[:, None] & is_c[None, :]),
+                    other=0.0,
+                ).to(tl.bfloat16)
+            # Factor per-token k_sc AFTER dot product (8x less ALU than scaling 128 elems before dot!)
+            qk_c = tl.dot(q_c, tl.trans(k_c_raw), out_dtype=tl.float32) * k_sc[None, :]
 
             kt_off = kt_base + offs_n64 * stride_ktn
             kt0 = tl.load(kt_off + 0, mask=mask_n, other=0.0).to(tl.float32)
@@ -1330,9 +1336,11 @@ if HAS_TRITON:
             p = tl.exp(qk - m_new[:, None])
             l_i = l_i * alpha + tl.sum(p, axis=1)
 
-            v_sc = tl.load(vs_base + offs_n64 * stride_vsn, mask=mask_n, other=0.0).to(tl.bfloat16)[:, None]
-            v_tile = tl.load(vf_base + offs_n64[:, None] * stride_vfn + offs_d[None, :], mask=mask_n[:, None], other=0.0).to(tl.bfloat16) * v_sc
-            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile, out_dtype=tl.float32)
+            # Factor per-token v_sc onto p BEFORE dot product (8x less ALU than scaling 128-wide V tile!)
+            v_sc = tl.load(vs_base + offs_n64 * stride_vsn, mask=mask_n, other=0.0).to(tl.float32)
+            p_v = (p * v_sc[None, :]).to(tl.bfloat16)
+            v_raw = tl.load(vf_base + offs_n64[:, None] * stride_vfn + offs_d[None, :], mask=mask_n[:, None], other=0.0).to(tl.bfloat16)
+            acc = acc * alpha[:, None] + tl.dot(p_v, v_raw, out_dtype=tl.float32)
             m_i = m_new
 
         valid = l_i > 0.0
@@ -1345,25 +1353,24 @@ if HAS_TRITON:
         tl.store(l_ptrs, lse_out, mask=mask_g)
 
 
-def _choose_decode_splits(B: int, H_kv: int, L: int, block_n: int = 64) -> int:
+def _choose_decode_splits(B: int, H_kv: int, L: int, block_n: int = 128) -> int:
     """Pick static Split-K factor saturating H100's 132 SMs (`~256` active blocks, power-of-two)."""
     max_splits = max(1, (L + block_n - 1) // block_n)
     target_blocks = 256
     raw = max(1, (target_blocks + (B * H_kv) - 1) // max(1, B * H_kv))
-    # Round up to clean power of two in [1, 32]
     s = 1
     while s < raw and s < 32:
         s *= 2
     return min(s, max_splits)
 
 
-def kairos_gqa_decode_attn(
+@torch.library.custom_op("kairos_lm::gqa_decode_attn", mutates_args=())
+def _gqa_decode_attn_op(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     num_splits: int = 0,
 ) -> torch.Tensor:
-    """Fair `CUDAGraph`-safe Split-K GQA FlashDecoding (`q`: `(B, H_q, 1, D)`, `k,v`: `(B, H_kv, L, D)`)."""
     B, H_q, Tq, D = q.shape
     H_kv = k.shape[1]
     L = k.shape[2]
@@ -1371,7 +1378,7 @@ def kairos_gqa_decode_attn(
     if (not HAS_TRITON) or (not q.is_cuda) or Tq != 1 or D not in (64, 128) or L < 512:
         return torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=(G > 1))
 
-    block_n = 64
+    block_n = 128 if L >= 2048 else 64
     S = num_splits if num_splits > 0 else _choose_decode_splits(B, H_kv, L, block_n=block_n)
     g_pad = max(16, 1 << (G - 1).bit_length())
     sm_scale = 1.0 / math.sqrt(float(D))
@@ -1416,7 +1423,26 @@ def kairos_gqa_decode_attn(
     return (o_part * w).sum(dim=2, keepdim=True).to(q.dtype)
 
 
-def kairos_gqa_decode_attn_fp8_hybrid(
+@_gqa_decode_attn_op.register_fake
+def _gqa_decode_attn_fake(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_splits: int = 0) -> torch.Tensor:
+    return q.new_empty((q.shape[0], q.shape[1], q.shape[2], v.shape[3]))
+
+
+def kairos_gqa_decode_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    num_splits: int = 0,
+) -> torch.Tensor:
+    """Fair `torch.compile` + `CUDAGraph`-safe Split-K GQA FlashDecoding (`q`: `(B, H_q, 1, D)`)."""
+    if (not HAS_TRITON) or (not q.is_cuda) or q.shape[2] != 1 or q.shape[3] not in (64, 128) or k.shape[2] < 512:
+        G = q.shape[1] // k.shape[1]
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=(G > 1))
+    return _gqa_decode_attn_op(q, k, v, num_splits)
+
+
+@torch.library.custom_op("kairos_lm::gqa_decode_attn_fp8_hybrid", mutates_args=())
+def _gqa_decode_attn_fp8_hybrid_op(
     q: torch.Tensor,
     k_fp8: torch.Tensor,
     k_scale: torch.Tensor,
@@ -1425,21 +1451,21 @@ def kairos_gqa_decode_attn_fp8_hybrid(
     v_scale: torch.Tensor,
     num_splits: int = 0,
 ) -> torch.Tensor:
-    """Fused Split-K FlashDecoding over hybrid `D_C FP8 E4M3 + 4 BF16` Dekker Vault K & `FP8` V (zero HBM dequant!)."""
     B, H_q, Tq, D = q.shape
     H_kv = k_fp8.shape[1]
     L = k_fp8.shape[2]
     D_C = D - 4
     G = H_q // H_kv
     if (not HAS_TRITON) or (not q.is_cuda) or Tq != 1 or D not in (64, 128):
-        k_dq = torch.cat([k_fp8.to(q.dtype) * k_scale.to(q.dtype), k_tail.to(q.dtype)], dim=-1)
+        k_dq = torch.cat([k_fp8[..., :D_C].to(q.dtype) * k_scale.to(q.dtype), k_tail.to(q.dtype)], dim=-1)
         v_dq = v_fp8.to(q.dtype) * v_scale.to(q.dtype)
         return torch.nn.functional.scaled_dot_product_attention(q, k_dq, v_dq, is_causal=False, enable_gqa=(G > 1))
 
-    block_n = 64
+    block_n = 128 if L >= 2048 else 64
     S = num_splits if num_splits > 0 else _choose_decode_splits(B, H_kv, L, block_n=block_n)
     g_pad = max(16, 1 << (G - 1).bit_length())
     sm_scale = 1.0 / math.sqrt(float(D))
+    k_aligned_d = bool(k_fp8.shape[-1] == D)
 
     o_part = torch.empty((B, H_q, S, D), device=q.device, dtype=torch.float32)
     lse_part = torch.empty((B, H_q, S), device=q.device, dtype=torch.float32)
@@ -1484,10 +1510,44 @@ def kairos_gqa_decode_attn_fp8_hybrid(
         D_C=D_C,
         S=S,
         BLOCK_N=block_n,
+        K_ALIGNED_D=k_aligned_d,
         num_warps=4,
-        num_stages=2,
+        num_stages=3,
     )
     if S == 1:
         return o_part.to(q.dtype)
     w = torch.softmax(lse_part, dim=2).unsqueeze(-1)
     return (o_part * w).sum(dim=2, keepdim=True).to(q.dtype)
+
+
+@_gqa_decode_attn_fp8_hybrid_op.register_fake
+def _gqa_decode_attn_fp8_hybrid_fake(
+    q: torch.Tensor,
+    k_fp8: torch.Tensor,
+    k_scale: torch.Tensor,
+    k_tail: torch.Tensor,
+    v_fp8: torch.Tensor,
+    v_scale: torch.Tensor,
+    num_splits: int = 0,
+) -> torch.Tensor:
+    return q.new_empty((q.shape[0], q.shape[1], q.shape[2], v_fp8.shape[3]))
+
+
+def kairos_gqa_decode_attn_fp8_hybrid(
+    q: torch.Tensor,
+    k_fp8: torch.Tensor,
+    k_scale: torch.Tensor,
+    k_tail: torch.Tensor,
+    v_fp8: torch.Tensor,
+    v_scale: torch.Tensor,
+    num_splits: int = 0,
+) -> torch.Tensor:
+    """`torch.compile` + `CUDAGraph`-safe Split-K FlashDecoding over aligned `D_C FP8 E4M3 + 4 BF16` Vault K & `FP8` V."""
+    D = q.shape[3]
+    D_C = D - 4
+    if (not HAS_TRITON) or (not q.is_cuda) or q.shape[2] != 1 or D not in (64, 128):
+        G = q.shape[1] // k_fp8.shape[1]
+        k_dq = torch.cat([k_fp8[..., :D_C].to(q.dtype) * k_scale.to(q.dtype), k_tail.to(q.dtype)], dim=-1)
+        v_dq = v_fp8.to(q.dtype) * v_scale.to(q.dtype)
+        return torch.nn.functional.scaled_dot_product_attention(q, k_dq, v_dq, is_causal=False, enable_gqa=(G > 1))
+    return _gqa_decode_attn_fp8_hybrid_op(q, k_fp8, k_scale, k_tail, v_fp8, v_scale, num_splits)
