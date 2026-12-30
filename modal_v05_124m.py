@@ -210,9 +210,11 @@ def train_and_audit_v05_124m_arm(
         max_py_start = (len(py_train_mm) - seq_len - 2) if py_train_mm is not None else 0
 
         nan_steps = 0
-        running_loss = 0.0
+        running_loss_t = torch.zeros((), device="cuda", dtype=torch.float32)
+        vf_prob_t = torch.tensor(cfg.vault_forcing_prob, device="cuda", dtype=torch.float32)
         total_clips = 0
         peak_logit_bound = 0.0
+        last_lmax = 0.0
         t_train0 = time.time()
         comp_model.train()
 
@@ -226,8 +228,8 @@ def train_and_audit_v05_124m_arm(
                 base_vf_prob=cfg.vault_forcing_prob,
             )
             opt.set_lr_scale(lr_scale)
+            vf_prob_t.fill_(vf_prob)
             opt.zero_grad(set_to_none=True)
-            step_loss = 0.0
 
             for _ in range(grad_accum):
                 if py_train_mm is None or python_mix_frac <= 0.0:
@@ -253,29 +255,32 @@ def train_and_audit_v05_124m_arm(
                 x = torch.from_numpy(x_np).to("cuda", non_blocking=True)
                 y = torch.from_numpy(y_np).to("cuda", non_blocking=True)
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    _, loss, _ = comp_model(x, targets=y, vf_prob_override=vf_prob)
+                    _, loss, _ = comp_model(x, targets=y, vf_prob_override=vf_prob_t)
                 (loss / grad_accum).backward()
-                lv = float(loss.item())
-                if not math.isfinite(lv):
-                    nan_steps += 1
-                step_loss += lv / grad_accum
+                running_loss_t.add_(loss.detach().float(), alpha=(1.0 / grad_accum))
 
             torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
             opt.step()
-            cs = apply_norm_aware_logit_clip_(raw_model, max_seq_len=seq_len, tau_clip=tau_clip)
-            total_clips += int(cs["n_clipped"])
-            peak_logit_bound = max(peak_logit_bound, float(cs["max_logit_bound"]))
-            running_loss += step_loss
+            log_now = (step % 500 == 0) or (step == steps)
+            if (step % 8 == 0) or log_now:
+                cs = apply_norm_aware_logit_clip_(raw_model, max_seq_len=seq_len, tau_clip=tau_clip, return_stats=log_now)
+                if log_now:
+                    total_clips += int(cs["n_clipped"])
+                    last_lmax = float(cs["max_logit_bound"])
+                    peak_logit_bound = max(peak_logit_bound, last_lmax)
 
-            if step % 500 == 0 or step == steps:
+            if log_now:
                 denom = 500 if (step % 500 == 0) else (step % 500)
-                avg_l = running_loss / max(1, denom)
-                running_loss = 0.0
+                rl_val = float(running_loss_t.item())
+                if not math.isfinite(rl_val):
+                    nan_steps += 1
+                avg_l = rl_val / max(1, denom)
+                running_loss_t.zero_()
                 el = time.time() - t_train0
                 tps = (step * tokens_per_step) / max(1e-3, el)
                 print(
                     f"[{arm}{mix_tag} s{seed}] step {step:4d}/{steps} | loss={avg_l:.4f} | "
-                    f"lr_m={opt.lr_muon:.2e} vf={vf_prob:.2f} lmax={cs['max_logit_bound']:.1f} | "
+                    f"lr_m={opt.lr_muon:.2e} vf={vf_prob:.2f} lmax={last_lmax:.1f} | "
                     f"{tps:,.0f} tok/s ({el:.0f}s)",
                     flush=True,
                 )
