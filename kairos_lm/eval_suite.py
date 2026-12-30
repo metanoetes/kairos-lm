@@ -441,7 +441,7 @@ def evaluate_d2_shadow_vault_and_mask2k(
     layer_n_chronicle: List[int] = []
     for lid in sm_layer_ids:
         mx = model.blocks[lid].mixer
-        if mx.mode.startswith("kairos_"):
+        if mx.mode.startswith("kairos_") or mx.mode in ("swa512_rope_early", "headwise_swa512_nope"):
             layer_n_vault.append(int(mx.n_vault))
             layer_n_pure_nope.append(int(getattr(mx, "n_pure_nope", 0)))
             layer_n_chronicle.append(int(getattr(mx, "n_chronicle", 0)))
@@ -780,7 +780,9 @@ def evaluate_bpe_fewshot_unadapted_kv(
     n_samples: int = 128,
     n_demos: int = 3,
     device: str = "cuda",
+    demo_position: str = "prefix",
 ) -> Dict[str, float]:
+    assert demo_position in ("prefix", "suffix"), f"Invalid demo_position={demo_position!r}"
     model.eval()
     all_keys = list(cue_bundle["keys"])
     all_vals = list(cue_bundle.get("vals", cue_bundle.get("values", [])))
@@ -800,8 +802,9 @@ def evaluate_bpe_fewshot_unadapted_kv(
             demo_seq.extend(cue_bundle["query"] + [k1] + cue_bundle["assign"] + [v1])
     demo_arr = np.asarray(demo_seq, dtype=np.int64)
     demo_len = len(demo_arr)
+    query_len = len(cue_bundle["query"]) + 1 + len(cue_bundle["assign"])
 
-    results: Dict[str, float] = {"n_shots": n_demos}
+    results: Dict[str, Any] = {"n_shots": n_demos, "demo_position": demo_position}
     for T_eval in seq_lens:
         doc_len = T_eval - demo_len
         eff_bs = max(1, min(batch_size, (batch_size * 1024) // max(1024, T_eval)))
@@ -815,7 +818,11 @@ def evaluate_bpe_fewshot_unadapted_kv(
                     eff_bs, doc_len, 8, 12 if T_eval <= 2048 else 20, split, rng,
                 )
                 demo_rep = torch.from_numpy(np.broadcast_to(demo_arr, (eff_bs, demo_len)).copy())
-                x_full = torch.cat([demo_rep, x_doc], dim=1).to(device)
+                if demo_position == "prefix":
+                    x_full = torch.cat([demo_rep, x_doc], dim=1).to(device)
+                else:
+                    # Suffix demos: insert 3-shot overwrite rule immediately BEFORE the final query so local heads see it!
+                    x_full = torch.cat([x_doc[:, :-query_len], demo_rep, x_doc[:, -query_len:]], dim=1).to(device)
                 with _amp_ctx(device):
                     logits, _, _ = model(x_full, last_only=True)
                 preds = logits[:, -1, :].argmax(dim=-1).cpu().tolist()

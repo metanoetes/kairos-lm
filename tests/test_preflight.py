@@ -41,7 +41,18 @@ def _tiny_cfg(arm: str) -> KairosConfig:
         d_gate=16,
         vault_forcing_prob=0.30 if ("v03" in arm or "v04" in arm) else 0.0,
         vault_forcing_mult=4.0,
-        use_v0_residual=(arm in ("kairos_v04_full", "kairos_v031_noconv_vres")),
+        use_v0_residual=(
+            arm
+            in (
+                "kairos_v04_full",
+                "kairos_v031_noconv_vres",
+                "kairos_v041",
+                "kairos_v042",
+                "kairos_v042b",
+                "headwise_swa512_nope_canon_v0",
+                "rope_ssmax_canon_v0",
+            )
+        ),
     )
 
 
@@ -56,8 +67,8 @@ def test_124m_wgmma_alignment_and_param_parity() -> None:
         assert all(d % 16 == 0 for d in cfg.d_ff_per_layer)
         m = KairosLM(cfg)
         counts[arm] = m.count_parameters()
-        # Strict WGMMA % 16 == 0 on ALL QKV / O / MLP Linear GEMMs in every v0.3 / v0.3.1 / v0.4 arm
-        if "v03" in arm or "v04" in arm or arm == "softmax_rope_gated_ssmax":
+        # Strict WGMMA % 16 == 0 on ALL QKV / O / MLP Linear GEMMs in every v0.3 / v0.3.1 / v0.4 / truth-serum arm
+        if "v03" in arm or "v04" in arm or arm in ("softmax_rope_gated_ssmax", "headwise_swa512_nope_canon_v0", "rope_ssmax_canon_v0"):
             for blk in m.blocks:
                 for proj_name in ("qkv", "o_proj"):
                     lin = getattr(blk.mixer, proj_name)
@@ -555,6 +566,69 @@ def test_detached_discourse_only_vault_forcing() -> None:
     assert l2_42.chron_clock.lam_eta.grad is None or float(l2_42.chron_clock.lam_eta.grad.abs().max().item()) == 0.0
     g2_eta = l2_42.clock.spiral_eta.grad
     assert g2_eta is None or float(g2_eta[:7].abs().max().item()) == 0.0
+
+    # 5. kairos_v042b: Bounded-Window Chronicle SSMax + ZERO VF grad leak to ALL chron_clock & forced discourse clock params!
+    m42b = KairosLM(default_config("kairos_v042b")).train()
+    l0_42b = m42b.blocks[0].mixer
+    l2_42b = m42b.blocks[2].mixer  # even -> med [0.0005, 0.0030]
+    l3_42b = m42b.blocks[3].mixer  # odd -> slow [0.0001, 0.0008]
+    # Bounded-Window Chronicle SSMax grows from t=0..1024 and saturates cleanly at 1/lam as t -> 1e6!
+    ssm_short = l2_42b._build_ssmax(64, x.device, lam_chron=l2_42b.chron_clock.get_lambda())
+    ssm_long = l2_42b._build_ssmax(16384, x.device, lam_chron=l2_42b.chron_clock.get_lambda())
+    assert float(ssm_short[0, 2, 63, 0].item()) > float(ssm_short[0, 2, 0, 0].item())
+    # At 16k, Chronicle SSMax must be strictly smaller than Pure-NoPE SSMax (bounded at 1/lam!)
+    assert float(ssm_long[0, 2, -1, 0].item()) < float(ssm_long[0, 0, -1, 0].item())
+    # Assert ZERO grad leak into ALL chron_clock params (lam_eta, tau_raw, kappa_raw, gamma_logit) on VF batches!
+    l2_42b.zero_grad(set_to_none=True)
+    q2b, k2b, _, _, _ = l2_42b._prep_qkv(x, vf_mask_bool=m_true)
+    (q2b[:, 2:10, :, 60:] * k2b[:, 2:10, :, 60:]).sum().backward()
+    for pname, p in l2_42b.chron_clock.named_parameters():
+        assert p.grad is None or float(p.grad.abs().max().item()) == 0.0, f"v042b leaked VF grad to chron_clock.{pname}: {p.grad}"
+    assert l2_42b.clock.spiral_eta.grad is None or float(l2_42b.clock.spiral_eta.grad[:7].abs().max().item()) == 0.0
+    assert l2_42b.clock.lin_gate.weight.grad is None or float(l2_42b.clock.lin_gate.weight.grad[:7].abs().max().item()) == 0.0
+    # Also assert L0-L1 forced discourse clocks get ZERO VF grad leak!
+    l0_42b.zero_grad(set_to_none=True)
+    q0b, k0b, _, _, _ = l0_42b._prep_qkv(x, vf_mask_bool=m_true)
+    (q0b[:, :10, :, 60:] * k0b[:, :10, :, 60:]).sum().backward()
+    assert l0_42b.clock.spiral_eta.grad is None or float(l0_42b.clock.spiral_eta.grad[:10].abs().max().item()) == 0.0
+    assert l0_42b.clock.gamma_logit.grad is None or float(l0_42b.clock.gamma_logit.grad[:10].abs().max().item()) == 0.0
+    assert l0_42b.clock.alpha.grad is None or float(l0_42b.clock.alpha.grad[:10].abs().max().item()) == 0.0
+
+
+def test_truth_serum_arms_swa_and_suffix_kv() -> None:
+    """Verify headwise_swa512_nope_canon_v0 audit parity + native SWA(512) and suffix-demo KV builder."""
+    from kairos_lm.eval_suite import evaluate_bpe_fewshot_unadapted_kv
+
+    torch.manual_seed(42)
+    # 1. headwise_swa512_nope_canon_v0: exact intact_native vs intact_exact parity and zero nonvault distant mass
+    cfg_swa = _tiny_cfg("headwise_swa512_nope_canon_v0")
+    m_swa = KairosLM(cfg_swa).eval()
+    # Shrink swa_window to 8 on tiny seq_len=32 to exercise SWA boundary directly
+    for blk in m_swa.blocks:
+        blk.mixer.swa_window = 8
+    x = torch.randint(0, cfg_swa.vocab_size, (1, 32))
+    pos = torch.arange(24, 32)
+    with torch.no_grad():
+        lg_nat, _, _ = m_swa(x, logits_positions=pos)
+        lg_ex, st_list = m_swa.forward_with_softmax_audit(x, pos, local_start=16, target_start=24, audit_mode="intact_exact", swa_window=16)
+        lg_tswa, _ = m_swa.forward_with_softmax_audit(x, pos, local_start=16, target_start=24, audit_mode="true_swa_nonvault", swa_window=16)
+    assert float((lg_nat - lg_ex).abs().max().item()) < 1e-4
+    assert float((lg_nat - lg_tswa).abs().max().item()) < 1e-4
+    # On L0-L1 (0 vaults) all heads have 0 dist_mass; on L2-L3 non-vault heads (2..7) have 0 dist_mass!
+    for li, st in st_list:
+        dm = st["dist_mass"]
+        nv = m_swa.blocks[li].mixer.n_vault
+        assert float(dm[:, nv:].abs().max().item()) == 0.0, f"L{li} SWA nonvault leaked dist_mass={dm[:, nv:].max()}"
+
+    # 2. Suffix-demo KV evaluation runs cleanly on tiny model and preserves exact sequence length
+    m_rc = KairosLM(_tiny_cfg("rope_ssmax_canon_v0")).eval()
+    val_toks = np.random.default_rng(7).integers(0, 200, size=4096, dtype=np.int64)
+    cues = {"prefix": [201, 202], "assign": [203], "query": [204, 205], "keys": list(range(210, 230)), "vals": list(range(230, 250))}
+    res_suf = evaluate_bpe_fewshot_unadapted_kv(
+        m_rc, val_toks, cues, seq_lens=(256,), batch_size=2, n_samples=2, n_demos=2, device="cpu", demo_position="suffix"
+    )
+    assert res_suf["demo_position"] == "suffix"
+    assert "T256_overwritten_acc" in res_suf and "T256_untouched_acc" in res_suf
 
 
 def test_b1_b2_b3a_exact_identities() -> None:
