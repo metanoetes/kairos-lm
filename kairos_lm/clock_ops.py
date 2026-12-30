@@ -124,6 +124,7 @@ class TorqueEMAChronicleClock(nn.Module):
         lam_max: float = 0.0006,
         gamma_min: float = 0.80,
         gamma_max: float = 0.98,
+        log_space_lam: bool = False,
     ) -> None:
         super().__init__()
         self.d_gate = d_gate
@@ -131,6 +132,7 @@ class TorqueEMAChronicleClock(nn.Module):
         self.lam_max = float(lam_max)
         self.gamma_min = float(gamma_min)
         self.gamma_max = float(gamma_max)
+        self.log_space_lam = bool(log_space_lam)
         init_g_frac = (0.92 - gamma_min) / max(1e-6, gamma_max - gamma_min)
         self.gamma_logit = nn.Parameter(_inv_sigmoid(torch.tensor([init_g_frac], dtype=torch.float32)))
         self.tau_raw = nn.Parameter(torch.zeros(1, dtype=torch.float32))
@@ -138,6 +140,9 @@ class TorqueEMAChronicleClock(nn.Module):
         self.lam_eta = nn.Parameter(torch.zeros(1, dtype=torch.float32))
 
     def get_lambda(self) -> torch.Tensor:
+        if self.log_space_lam:
+            log_ratio = math.log(self.lam_max / max(1e-12, self.lam_min))
+            return self.lam_min * torch.exp(torch.sigmoid(self.lam_eta.float()) * log_ratio)
         return self.lam_min + (self.lam_max - self.lam_min) * torch.sigmoid(self.lam_eta.float())
 
     def get_gamma(self) -> torch.Tensor:

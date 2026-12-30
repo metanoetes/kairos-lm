@@ -55,6 +55,7 @@ VALID_ARMS = (
     "kairos_v031_b1",
     "kairos_v04_full",
     "kairos_v031_noconv_vres",
+    "kairos_v041",
 )
 
 NO_DECAY_OR_FP32_TOKENS = (
@@ -248,6 +249,8 @@ _KAIROS_MODES = (
     "kairos_v031_b1",
     "kairos_v04_full",
     "kairos_v031_noconv",
+    "kairos_v041_early",
+    "kairos_v041",
 )
 
 
@@ -284,9 +287,9 @@ class KairosSoftmaxLayer(nn.Module):
         self.n_chronicle = 0
         if mode in ("kairos_dekker", "kairos_v02"):
             self.n_vault = max(1, n_heads // 4) if n_heads > 1 else 0
-        elif mode in ("kairos_v03_early", "kairos_v031_early"):
+        elif mode in ("kairos_v03_early", "kairos_v031_early", "kairos_v041_early"):
             self.n_vault = 0
-        elif mode in ("kairos_v03", "kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv"):
+        elif mode in ("kairos_v03", "kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv", "kairos_v041"):
             self.n_vault = max(2, n_heads // 4) if n_heads >= 4 else (1 if n_heads > 1 else 0)
             self.n_chronicle = 1 if self.n_vault >= 2 else 0
             self.n_pure_nope = self.n_vault - self.n_chronicle
@@ -380,7 +383,7 @@ class KairosSoftmaxLayer(nn.Module):
             self.register_buffer("dekker_rot_mask", rot_mask, persistent=False)
             self.ssmax_logit = nn.Parameter(_inv_softplus(torch.full((self.n_vault,), 0.18)))
             self.ssmax_log_tau = nn.Parameter(torch.zeros(self.n_vault))
-        elif mode == "kairos_v031_early":
+        elif mode in ("kairos_v031_early", "kairos_v041_early"):
             # L0-L1: 0 vaults, fused QKV + EMA u_proj in ONE WGMMA-aligned GEMM (2208 + 384 = 2592 = 162 * 16)
             self.d_c = self.d_head - 4
             self.d_q_total = n_heads * self.d_c
@@ -391,6 +394,10 @@ class KairosSoftmaxLayer(nn.Module):
             self.clock = DeepFlooredRoleSplitClock(
                 d_model, n_heads, mode=clock_mode, d_gate=d_gate, n_vault_override=0, external_proj=True
             )
+            if mode == "kairos_v041_early":
+                vf_disc = torch.zeros((1, n_heads, 1), dtype=torch.bool)
+                vf_disc[:, : self.clock.n_disc, :] = True
+                self.register_buffer("vf_disc_mask", vf_disc, persistent=False)
             inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.d_c, 2, dtype=torch.float32) / self.d_head))
             self.register_buffer("inv_freq", inv_freq, persistent=False)
         elif mode in ("kairos_v031", "kairos_v031_noconv"):
@@ -433,8 +440,8 @@ class KairosSoftmaxLayer(nn.Module):
             self.register_buffer("inv_freq", inv_freq, persistent=False)
             self.ssmax_logit = nn.Parameter(_inv_softplus(torch.full((self.n_vault,), 0.18)))
             self.ssmax_log_tau = nn.Parameter(torch.zeros(self.n_vault))
-        elif mode == "kairos_v031_b1":
-            # L2-L11: Shift-add 4-tap + B1 Dead-Zoned Torque-EMA Chronicle (d_g=16 fused in QKV: 2240 = 140 * 16)
+        elif mode in ("kairos_v031_b1", "kairos_v041"):
+            # L2-L11: Shift-add 4-tap (+ B2 complex bind in v041) + B1 Torque-EMA Chronicle (d_g=16 fused: 2240 = 140 * 16)
             self.d_c = self.d_head - 4
             self.d_u_chron = min(16, d_gate)
             self.n_dekker = self.n_chronicle + self.n_nonvault
@@ -444,15 +451,21 @@ class KairosSoftmaxLayer(nn.Module):
             self.d_q_nv = self.n_nonvault * self.d_c
             self.d_q_total = self.d_q_vault + self.d_q_nv
             self.qkv = nn.Linear(d_model, 2 * self.d_q_total + n_heads * self.d_head + self.d_u_chron, bias=False)
-            self.v_q_shift = VaultShiftConv4(self.d_q_vault, use_complex_bind=False)
-            self.v_k_shift = VaultShiftConv4(self.d_q_vault, use_complex_bind=False)
+            use_b2 = (mode == "kairos_v041")
+            self.v_q_shift = VaultShiftConv4(self.d_q_vault, use_complex_bind=use_b2)
+            self.v_k_shift = VaultShiftConv4(self.d_q_vault, use_complex_bind=use_b2)
             self.q_norm_v = HeadRMSNorm(self.d_head)
             self.k_norm_v = HeadRMSNorm(self.d_head)
             self.q_norm_chron = HeadRMSNorm(self.d_c)
             self.k_norm_chron = HeadRMSNorm(self.d_c)
             self.q_norm_nv = HeadRMSNorm(self.d_c)
             self.k_norm_nv = HeadRMSNorm(self.d_c)
-            self.chron_clock = TorqueEMAChronicleClock(d_gate=self.d_u_chron, lam_min=0.0001, lam_max=0.0006)
+            if mode == "kairos_v041":
+                self.chron_clock = TorqueEMAChronicleClock(
+                    d_gate=self.d_u_chron, lam_min=0.0001, lam_max=0.0018, log_space_lam=True
+                )
+            else:
+                self.chron_clock = TorqueEMAChronicleClock(d_gate=self.d_u_chron, lam_min=0.0001, lam_max=0.0006)
             self.clock = DeepFlooredRoleSplitClock(
                 d_model, self.n_nonvault, mode="linear", d_gate=d_gate, n_vault_override=0
             )
@@ -762,7 +775,7 @@ class KairosSoftmaxLayer(nn.Module):
                 diag["ssmax_tau_mean"] = torch.exp(self.ssmax_log_tau.float().clamp(-2.0, 2.5)).mean().detach()
             return q_full, k_full, v_full, diag, consult_logits
 
-        if self.mode == "kairos_v031_early":
+        if self.mode in ("kairos_v031_early", "kairos_v041_early"):
             qkv_u = self.qkv(x_norm)
             dq = self.d_q_total
             dv = H * Dh
@@ -772,8 +785,11 @@ class KairosSoftmaxLayer(nn.Module):
             u_raw = qkv_u[..., 2 * dq + dv :]
             v_full = self._blend_v0(v_full, v_0)
             g_nv, clock_nv, lam_nv = self.clock(x_norm, ext_proj=u_raw)
-            # L0-L1 has 0 vaults -> NO Vault-Forcing on L0-L1!
-            lam_bh = lam_nv.view(1, H).expand(B, H)
+            if self.mode == "kairos_v041_early":
+                # Detached Discourse-Only VF on L0-L1 (h=0..9 forced & detached; rulers h=10,11 untouched!)
+                lam_bh = self._apply_detached_discourse_vf(lam_nv, vf_mask_bool, vf_mult).squeeze(-1).expand(B, H)
+            else:
+                lam_bh = lam_nv.view(1, H).expand(B, H)
             dummy_v = q_nv_raw.new_empty((1, 1, 1))
             dummy_f = clock_nv.new_empty((1, 1))
             dummy_b = clock_nv.new_empty((1, 1, 1))
@@ -869,7 +885,7 @@ class KairosSoftmaxLayer(nn.Module):
                 diag["ssmax_tau_mean"] = torch.exp(self.ssmax_log_tau.float().clamp(-2.0, 2.5)).mean().detach()
             return q_full, k_full, v_full.contiguous(), diag, consult_logits
 
-        if self.mode == "kairos_v031_b1":
+        if self.mode in ("kairos_v031_b1", "kairos_v041"):
             qkv_u = self.qkv(x_norm)
             dq_v, dq_tot, dv = self.d_q_vault, self.d_q_total, H * Dh
             q_vault_raw = qkv_u[..., :dq_v]
@@ -916,6 +932,8 @@ class KairosSoftmaxLayer(nn.Module):
                 diag["g_chron_mean"] = g_ch.mean().detach()
                 diag["lam_chron_mean"] = lam_ch.mean().detach()
                 diag["chron_gamma"] = self.chron_clock.get_gamma().mean().detach()
+                if self.v_q_shift.alpha_bind is not None:
+                    diag["alpha_bind_abs"] = self.v_q_shift.alpha_bind.float().abs().mean().detach()
                 diag["g_nonvault_mean"] = g_nv.mean().detach()
                 diag["g_nonvault_min"] = g_nv.min().detach()
                 diag["eps_nonvault_min"] = self.clock.get_epsilons().min().detach()
@@ -985,6 +1003,8 @@ class KairosSoftmaxLayer(nn.Module):
                 diag["g_chron_mean"] = g_ch.mean().detach()
                 diag["lam_chron_mean"] = lam_ch.mean().detach()
                 diag["chron_gamma"] = self.chron_clock.get_gamma().mean().detach()
+                if self.v_q_shift.alpha_bind is not None:
+                    diag["alpha_bind_abs"] = self.v_q_shift.alpha_bind.float().abs().mean().detach()
                 diag["b_sal_abs_mean"] = b_sal.abs().mean().detach()
                 diag["alpha_bind_abs"] = self.v_q_shift.alpha_bind.float().abs().mean().detach()
                 diag["g_nonvault_mean"] = g_nv.mean().detach()
@@ -1303,6 +1323,8 @@ class KairosBlock(nn.Module):
             "kairos_v031_b1",
             "kairos_v04_full",
             "kairos_v031_noconv",
+            "kairos_v041_early_ema",
+            "kairos_v041",
             "nope_sota",
             "rope_sota",
             "rope_sota_ssmax",
@@ -1345,7 +1367,11 @@ class KairosBlock(nn.Module):
             self.mixer = KairosSoftmaxLayer(
                 d_model=d_model, n_heads=n_heads, mode="kairos_v031", clock_mode="linear", rope_base=rope_base, d_gate=d_gate, has_v0_residual=has_v0_residual
             )
-        elif layer_type in ("kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv"):
+        elif layer_type == "kairos_v041_early_ema":
+            self.mixer = KairosSoftmaxLayer(
+                d_model=d_model, n_heads=n_heads, mode="kairos_v041_early", clock_mode="ema", rope_base=rope_base, d_gate=d_gate, has_v0_residual=has_v0_residual
+            )
+        elif layer_type in ("kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv", "kairos_v041"):
             self.mixer = KairosSoftmaxLayer(
                 d_model=d_model, n_heads=n_heads, mode=layer_type, clock_mode="linear", rope_base=rope_base, d_gate=d_gate, has_v0_residual=has_v0_residual
             )
@@ -1419,6 +1445,9 @@ def _layer_schedule(arm: str, n_layers: int) -> List[str]:
     if arm == "kairos_v031_noconv_vres":
         n_early = min(2, max(1, n_layers - 1)) if n_layers >= 2 else 0
         return [("kairos_v031_early_ema" if i < n_early else "kairos_v031_noconv") for i in range(n_layers)]
+    if arm == "kairos_v041":
+        n_early = min(2, max(1, n_layers - 1)) if n_layers >= 2 else 0
+        return [("kairos_v041_early_ema" if i < n_early else "kairos_v041") for i in range(n_layers)]
     if arm == "softmax_rope_gated":
         return ["rope_sota"] * n_layers
     if arm == "softmax_rope_gated_ssmax":
@@ -1452,7 +1481,7 @@ def compute_matched_layer_dffs(
     d_gate: int = 32,
 ) -> Tuple[int, ...]:
     """Compute per-layer `d_ff` (`% 16 == 0`) matching `target_params` within <= 18,432 params (<= 0.015%)."""
-    use_v0 = arm in ("kairos_v04_full", "kairos_v031_noconv_vres")
+    use_v0 = arm in ("kairos_v04_full", "kairos_v031_noconv_vres", "kairos_v041")
     probe_cfg = KairosConfig(
         arm=arm,
         vocab_size=vocab_size,
@@ -1519,8 +1548,8 @@ def default_config(arm: str, n_layers: int = 12, d_model: int = 768, n_heads: in
     dffs = compute_matched_layer_dffs(
         arm=arm, target_params=target, vocab_size=50304, d_model=d_model, n_heads=n_heads, n_layers=n_layers, base_d_ff=base_d_ff
     )
-    vf_prob = 0.30 if arm in ("kairos_v03_softmax", "kairos_v03_hybrid3to1", "kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv_vres") else 0.0
-    use_v0 = arm in ("kairos_v04_full", "kairos_v031_noconv_vres")
+    vf_prob = 0.30 if arm in ("kairos_v03_softmax", "kairos_v03_hybrid3to1", "kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv_vres", "kairos_v041") else 0.0
+    use_v0 = arm in ("kairos_v04_full", "kairos_v031_noconv_vres", "kairos_v041")
     return KairosConfig(
         arm=arm,
         vocab_size=50304,
@@ -1619,7 +1648,7 @@ class KairosLM(nn.Module):
                 n_v = m.n_vault
                 n_nv = H - n_v
                 ring_kv_bytes += 2 * batch_size * (n_v * seq_len + n_nv * eff_ring) * Dh * kv_dtype_bytes
-                if m.mode in ("kairos_v03", "kairos_v031", "kairos_v031_b1", "kairos_v04_full"):
+                if m.mode in ("kairos_v03", "kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v041"):
                     vault_conv_bytes += 2 * batch_size * m.d_q_vault * 3 * kv_dtype_bytes
             else:
                 ring_kv_bytes += 2 * batch_size * H * seq_len * Dh * kv_dtype_bytes

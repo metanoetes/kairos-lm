@@ -508,6 +508,30 @@ def test_detached_discourse_only_vault_forcing() -> None:
         g_eta = l2.clock.spiral_eta.grad
         assert g_eta is None or float(g_eta[:7].abs().max().item()) == 0.0, f"{arm}: leaked VF grad {g_eta[:7]}"
 
+    # 3. kairos_v041: Detached Discourse-Only VF on BOTH L0-L1 (h=0..9 forced & detached, rulers 10..11 untouched) & L2+!
+    m41 = KairosLM(default_config("kairos_v041")).train()
+    x = torch.randn(2, 16, 768)
+    m_false = torch.zeros((2, 1, 1), dtype=torch.bool)
+    m_true = torch.ones((2, 1, 1), dtype=torch.bool)
+    l0 = m41.blocks[0].mixer
+    with torch.no_grad():
+        q0_f, _, _, _, _ = l0._prep_qkv(x, vf_mask_bool=m_false)
+        q0_t, _, _, _, _ = l0._prep_qkv(x, vf_mask_bool=m_true)
+    assert float((q0_f[:, 10:] - q0_t[:, 10:]).abs().max().item()) == 0.0, "v041 L0 rulers must be untouched by VF"
+    assert float((q0_f[:, :10, 8, 60] * 4.0 - q0_t[:, :10, 8, 60]).abs().max().item()) < 1e-4, "v041 L0 discourse must 4x"
+    l0.zero_grad(set_to_none=True)
+    q0_g, k0_g, _, _, _ = l0._prep_qkv(x, vf_mask_bool=m_true)
+    (q0_g[:, :10, :, 60:] * k0_g[:, :10, :, 60:]).sum().backward()
+    g0_eta = l0.clock.spiral_eta.grad
+    assert g0_eta is None or float(g0_eta[:10].abs().max().item()) == 0.0, f"v041 L0 leaked VF grad {g0_eta[:10]}"
+    # Verify log-space B1 Chronicle bounds [0.0001, 0.0018]
+    c2 = m41.blocks[2].mixer.chron_clock
+    with torch.no_grad():
+        c2.lam_eta.fill_(100.0)
+        assert abs(float(c2.get_lambda().item()) - 0.0018) < 1e-6
+        c2.lam_eta.fill_(-100.0)
+        assert abs(float(c2.get_lambda().item()) - 0.0001) < 1e-6
+
 
 def test_b1_b2_b3a_exact_identities() -> None:
     """Verify B1 Torque-EMA Chronicle pause/tick + bounds, B2 shift-add exactness vs Conv1d, & B3a 62+2 salience."""
