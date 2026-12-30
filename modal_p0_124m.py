@@ -610,6 +610,72 @@ def train_and_audit_p0_arm(
     return out
 
 
+@app.function(
+    image=gpu_image,
+    gpu="H100",
+    volumes={"/cache": data_vol, "/vol": out_vol},
+    timeout=900,
+)
+def run_triton_verify_h100() -> Dict[str, Any]:
+    """Fast (~90s, ~$0.12) H100 verification: fp32 GPU Triton vs CPU parity on all 4 v0.4 arms + 1k/4k tok/s."""
+    from kairos_lm.model import KairosConfig, KairosLM, default_config
+
+    t0 = time.time()
+    torch.set_float32_matmul_precision("highest")
+    parity: Dict[str, Any] = {}
+    for arm in ("kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv_vres"):
+        torch.manual_seed(2026)
+        cfg = default_config(arm, n_layers=4, d_model=512, n_heads=8, base_d_ff=1024)
+        cfg.vocab_size = 256
+        cfg.vault_forcing_prob = 0.0  # deterministic parity
+        m_cpu = KairosLM(cfg).float().train()
+        m_gpu = KairosLM(cfg).float().train()
+        m_gpu.load_state_dict(m_cpu.state_dict())
+        m_gpu = m_gpu.cuda()
+        x = torch.randint(0, 256, (2, 96))
+        y = torch.randint(0, 256, (2, 96))
+        lc, lossc, _ = m_cpu(x, targets=y)
+        lossc.backward()
+        lg, lossg, _ = m_gpu(x.cuda(), targets=y.cuda())
+        lossg.backward()
+        fwd_rel = float((lg.detach().cpu() - lc.detach()).norm().item() / max(1e-8, lc.detach().norm().item()))
+        max_grad_rel = 0.0
+        worst_param = ""
+        for (nc, pc), (_, pg) in zip(m_cpu.named_parameters(), m_gpu.named_parameters()):
+            assert pc.grad is not None and pg.grad is not None, f"Missing grad on {arm}.{nc}"
+            rel = float((pg.grad.detach().cpu() - pc.grad.detach()).norm().item() / max(1e-6, pc.grad.detach().norm().item()))
+            if rel > max_grad_rel:
+                max_grad_rel = rel
+                worst_param = nc
+        parity[arm] = {"fwd_rel": fwd_rel, "max_grad_rel": max_grad_rel, "worst_param": worst_param}
+        print(f"  [FP32 PARITY {arm:24s}] fwd_rel={fwd_rel:.2e} | max_grad_rel={max_grad_rel:.2e} ({worst_param})", flush=True)
+        assert fwd_rel < 2e-4 and max_grad_rel < 5e-4, f"Parity failed on {arm}: {parity[arm]}"
+        del m_cpu, m_gpu
+        torch.cuda.empty_cache()
+
+    # Fast 1k & 4k compiled bf16 benchmark (skips 16k cold compile -> 2x faster turnaround!)
+    torch.set_float32_matmul_precision("high")
+    bench: Dict[str, Any] = {}
+    for arm in ("kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv_vres"):
+        cfg = default_config(arm)
+        m = KairosLM(cfg).cuda()
+        cm = torch.compile(m)
+        row: Dict[str, Any] = {}
+        for T_b, bs_b in [(1024, 32), (4096, 8)]:
+            torch.cuda.reset_peak_memory_stats()
+            tps = benchmark_throughput(cm, seq_len=T_b, batch_size=bs_b, device="cuda")
+            vram = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 2)
+            row[f"T{T_b}_tok_s"] = tps
+            row[f"T{T_b}_vram_gb"] = vram
+            print(f"  124M {arm:26s} | T={T_b:5d} (B={bs_b:2d}) | {tps:10,.1f} tok/s | {vram:5.2f} GB", flush=True)
+        bench[arm] = row
+        del cm, m
+        torch.cuda.empty_cache()
+
+    el = round(time.time() - t0, 1)
+    return {"gpu": torch.cuda.get_device_name(0), "parity": parity, "bench_124m": bench, "elapsed_s": el, "est_usd": round(el * H100_RATE_PER_SEC, 4)}
+
+
 @app.local_entrypoint()
 def main(
     mode: str = "smoke",
@@ -643,6 +709,13 @@ def main(
         smoke_path = Path(_REPO_DIR) / "results/p0_v04_bench_h100.json"
         smoke_path.write_text(json.dumps(res, indent=2))
         print(f"Saved H100 v0.4 speed bench -> {smoke_path} (est ${res['est_usd']:.3f})")
+        return
+
+    if mode == "verify_triton":
+        res = run_triton_verify_h100.remote()
+        vpath = Path(_REPO_DIR) / "results/p0_v04_triton_verify_h100.json"
+        vpath.write_text(json.dumps(res, indent=2))
+        print(f"Saved H100 Triton parity + speed report -> {vpath} (est ${res['est_usd']:.3f})")
         return
 
     raw_specs = [a.strip() for a in arms.split(",") if a.strip()] if arms.strip() else list(VALID_ARMS)

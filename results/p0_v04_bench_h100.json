@@ -1,0 +1,167 @@
+{
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "bench_124m": {
+    "softmax_rope_gated_ssmax": {
+      "params": 123884208,
+      "d_ff_per_layer": [
+        2064,
+        2048,
+        2064,
+        2048,
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2064,
+        2048,
+        2048
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 12,
+        "n_gdn_layers": 0,
+        "kv_gb": 77.3094,
+        "gdn_fp32_state_gb": 0.0,
+        "total_gb": 77.3094,
+        "ring2048_kv_gb": 77.3094,
+        "ring2048_total_gb": 77.3094
+      },
+      "T1024_tok_s": 434735.3,
+      "T1024_vram_gb": 23.61,
+      "T4096_tok_s": 331202.7,
+      "T4096_vram_gb": 23.59,
+      "T16384_tok_s": 207144.2,
+      "T16384_vram_gb": 23.62
+    },
+    "kairos_v031": {
+      "params": 123884046,
+      "d_ff_per_layer": [
+        2064,
+        2064,
+        2048,
+        2064,
+        2048,
+        2064,
+        2064,
+        2048,
+        2064,
+        2048,
+        2064,
+        2048
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 12,
+        "n_gdn_layers": 0,
+        "kv_gb": 77.3094,
+        "gdn_fp32_state_gb": 0.0,
+        "total_gb": 77.3101,
+        "ring2048_kv_gb": 18.0187,
+        "ring2048_total_gb": 18.0195
+      },
+      "T1024_tok_s": 314900.1,
+      "T1024_vram_gb": 23.34,
+      "T4096_tok_s": 273873.4,
+      "T4096_vram_gb": 23.34,
+      "T16384_tok_s": 185961.6,
+      "T16384_vram_gb": 23.34
+    },
+    "kairos_v031_b1": {
+      "params": 123888674,
+      "d_ff_per_layer": [
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2048
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 12,
+        "n_gdn_layers": 0,
+        "kv_gb": 77.3094,
+        "gdn_fp32_state_gb": 0.0,
+        "total_gb": 77.3101,
+        "ring2048_kv_gb": 18.0187,
+        "ring2048_total_gb": 18.0195
+      },
+      "T1024_tok_s": 305810.3,
+      "T1024_vram_gb": 23.27,
+      "T4096_tok_s": 268249.5,
+      "T4096_vram_gb": 23.27,
+      "T16384_tok_s": 181697.6,
+      "T16384_vram_gb": 23.28
+    },
+    "kairos_v04_full": {
+      "params": 123890570,
+      "d_ff_per_layer": [
+        2064,
+        2048,
+        2064,
+        2048,
+        2064,
+        2048,
+        2048,
+        2064,
+        2048,
+        2064,
+        2048,
+        2048
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 12,
+        "n_gdn_layers": 0,
+        "kv_gb": 77.3094,
+        "gdn_fp32_state_gb": 0.0,
+        "total_gb": 77.3101,
+        "ring2048_kv_gb": 18.0187,
+        "ring2048_total_gb": 18.0194
+      },
+      "T1024_tok_s": 292263.0,
+      "T1024_vram_gb": 24.74,
+      "T4096_tok_s": 257979.1,
+      "T4096_vram_gb": 24.73,
+      "T16384_tok_s": 176358.7,
+      "T16384_vram_gb": 24.73
+    },
+    "kairos_v031_noconv_vres": {
+      "params": 123902242,
+      "d_ff_per_layer": [
+        2064,
+        2064,
+        2048,
+        2064,
+        2064,
+        2048,
+        2064,
+        2064,
+        2048,
+        2064,
+        2064,
+        2048
+      ],
+      "serving_state_b32_64k": {
+        "n_softmax_layers": 12,
+        "n_gdn_layers": 0,
+        "kv_gb": 77.3094,
+        "gdn_fp32_state_gb": 0.0,
+        "total_gb": 77.3094,
+        "ring2048_kv_gb": 18.0187,
+        "ring2048_total_gb": 18.0187
+      },
+      "T1024_tok_s": 326826.0,
+      "T1024_vram_gb": 23.36,
+      "T4096_tok_s": 284351.9,
+      "T4096_vram_gb": 23.36,
+      "T16384_tok_s": 188994.8,
+      "T16384_vram_gb": 23.36
+    }
+  },
+  "elapsed_s": 868.0,
+  "est_usd": 1.0344
+}
