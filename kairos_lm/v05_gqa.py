@@ -48,6 +48,7 @@ from .triton_dekker_gqa import (
     kairos_gqa_decode_attn,
     kairos_gqa_decode_attn_fp8_hybrid,
     kairos_gqa_dekker_pack,
+    kairos_write_fp8_vault_slot,
 )
 
 
@@ -847,17 +848,13 @@ class KairosV05Attention(nn.Module):
             if "k_vault_fp8" in layer_cache:
                 kf8_buf, ksc_buf, kt_buf = layer_cache["k_vault_fp8"], layer_cache["k_vault_scale"], layer_cache["k_vault_tail"]
                 vf8_buf, vsc_buf = layer_cache["v_vault_fp8"], layer_cache["v_vault_scale"]
-                pad_fp8 = bool(kf8_buf.shape[-1] == Dh)
-                kf8_t, ksc_t, kt_t = quantize_hybrid_fp8_bf16_k(k_v_pk, pad_to_head=pad_fp8)
-                vf8_t, vsc_t = quantize_fp8_v(v_t[:, :1])
                 if pos_tensor is not None:
-                    kf8_buf.view(torch.uint8).index_copy_(2, pos_tensor, kf8_t.view(torch.uint8))
-                    ksc_buf.index_copy_(2, pos_tensor, ksc_t)
-                    kt_buf.index_copy_(2, pos_tensor, kt_t)
-                    vf8_buf.view(torch.uint8).index_copy_(2, pos_tensor, vf8_t.view(torch.uint8))
-                    vsc_buf.index_copy_(2, pos_tensor, vsc_t)
+                    kairos_write_fp8_vault_slot(k_v_pk, v_t[:, :1], pos_tensor, kf8_buf, ksc_buf, kt_buf, vf8_buf, vsc_buf)
                     v_len = fixed_vault_len if fixed_vault_len is not None else (pos_idx + 1)
                 else:
+                    pad_fp8 = bool(kf8_buf.shape[-1] == Dh)
+                    kf8_t, ksc_t, kt_t = quantize_hybrid_fp8_bf16_k(k_v_pk, pad_to_head=pad_fp8)
+                    vf8_t, vsc_t = quantize_fp8_v(v_t[:, :1])
                     kf8_buf[:, :, pos_idx : pos_idx + 1].copy_(kf8_t)
                     ksc_buf[:, :, pos_idx : pos_idx + 1].copy_(ksc_t)
                     kt_buf[:, :, pos_idx : pos_idx + 1].copy_(kt_t)

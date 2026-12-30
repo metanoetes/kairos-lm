@@ -364,9 +364,10 @@ def _audit_64k_hybrid_fp8_vault() -> Dict[str, float]:
     }
 
 
-@app.function(image=gpu_image, gpu="H100", timeout=1200)
+@app.function(image=gpu_image, gpu="H100", timeout=1800)
 def run_v05_smoke_h100() -> Dict[str, Any]:
     t0 = time.time()
+    os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "8"
     # Strict pure fp32 (NO TF32!) during GPU vs CPU Triton kernel parity check!
     torch.set_float32_matmul_precision("highest")
     torch.backends.cuda.matmul.allow_tf32 = False

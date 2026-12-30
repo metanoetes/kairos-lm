@@ -1520,6 +1520,139 @@ def _gqa_decode_attn_fp8_hybrid_op(
     return (o_part * w).sum(dim=2, keepdim=True).to(q.dtype)
 
 
+if HAS_TRITON:
+
+    @triton.jit
+    def _write_fp8_vault_slot_kernel(
+        K_ptr,
+        V_ptr,
+        POS_ptr,
+        KFP8_ptr,
+        KSC_ptr,
+        KTAIL_ptr,
+        VFP8_ptr,
+        VSC_ptr,
+        stride_kb,
+        stride_vb,
+        stride_kfb,
+        stride_kfn,
+        stride_ksb,
+        stride_ksn,
+        stride_ktb,
+        stride_ktn,
+        stride_vfb,
+        stride_vfn,
+        stride_vsb,
+        stride_vsn,
+        D: tl.constexpr,
+        D_C: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        slot = tl.load(POS_ptr).to(tl.int64)
+        offs_d = tl.arange(0, D)
+        is_c = offs_d < D_C
+
+        k_row = tl.load(K_ptr + b * stride_kb + offs_d).to(tl.float32)
+        k_c = tl.where(is_c, k_row, 0.0)
+        k_sc = tl.maximum(tl.max(tl.abs(k_c), axis=0) / 448.0, 1e-8).to(tl.bfloat16)
+        k_q = tl.minimum(tl.maximum(k_c / k_sc.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+        tl.store(KFP8_ptr + b * stride_kfb + slot * stride_kfn + offs_d, k_q)
+        tl.store(KSC_ptr + b * stride_ksb + slot * stride_ksn, k_sc)
+
+        offs_t = tl.arange(0, 4)
+        kt = tl.load(K_ptr + b * stride_kb + D_C + offs_t).to(tl.bfloat16)
+        tl.store(KTAIL_ptr + b * stride_ktb + slot * stride_ktn + offs_t, kt)
+
+        v_row = tl.load(V_ptr + b * stride_vb + offs_d).to(tl.float32)
+        v_sc = tl.maximum(tl.max(tl.abs(v_row), axis=0) / 448.0, 1e-8).to(tl.bfloat16)
+        v_q = tl.minimum(tl.maximum(v_row / v_sc.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+        tl.store(VFP8_ptr + b * stride_vfb + slot * stride_vfn + offs_d, v_q)
+        tl.store(VSC_ptr + b * stride_vsb + slot * stride_vsn, v_sc)
+
+
+@torch.library.custom_op(
+    "kairos_lm::write_fp8_vault_slot",
+    mutates_args=("k_fp8_buf", "k_sc_buf", "k_tail_buf", "v_fp8_buf", "v_sc_buf"),
+)
+def _write_fp8_vault_slot_op(
+    k_v: torch.Tensor,
+    v_v: torch.Tensor,
+    pos_tensor: torch.Tensor,
+    k_fp8_buf: torch.Tensor,
+    k_sc_buf: torch.Tensor,
+    k_tail_buf: torch.Tensor,
+    v_fp8_buf: torch.Tensor,
+    v_sc_buf: torch.Tensor,
+) -> None:
+    B = k_v.shape[0]
+    D = k_v.shape[-1]
+    D_C = D - 4
+    if HAS_TRITON and k_v.is_cuda and D in (64, 128) and k_fp8_buf.shape[-1] == D:
+        kv_c = k_v.contiguous()
+        vv_c = v_v.contiguous()
+        _write_fp8_vault_slot_kernel[(B,)](
+            kv_c,
+            vv_c,
+            pos_tensor,
+            k_fp8_buf,
+            k_sc_buf,
+            k_tail_buf,
+            v_fp8_buf,
+            v_sc_buf,
+            kv_c.stride(0),
+            vv_c.stride(0),
+            k_fp8_buf.stride(0),
+            k_fp8_buf.stride(2),
+            k_sc_buf.stride(0),
+            k_sc_buf.stride(2),
+            k_tail_buf.stride(0),
+            k_tail_buf.stride(2),
+            v_fp8_buf.stride(0),
+            v_fp8_buf.stride(2),
+            v_sc_buf.stride(0),
+            v_sc_buf.stride(2),
+            D=D,
+            D_C=D_C,
+            num_warps=2,
+        )
+        return
+    # CPU / non-aligned fallback
+    k_c = k_v[..., :D_C]
+    k_tail = k_v[..., D_C:].to(torch.bfloat16)
+    k_sc = (k_c.float().abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-8).to(torch.bfloat16)
+    k_fp8 = (k_c.float() / k_sc.float()).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    if k_fp8_buf.shape[-1] == D:
+        k_fp8 = torch.cat([k_fp8, torch.zeros(k_fp8.shape[:-1] + (4,), device=k_fp8.device, dtype=torch.float8_e4m3fn)], dim=-1)
+    v_sc = (v_v.float().abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-8).to(torch.bfloat16)
+    v_fp8 = (v_v.float() / v_sc.float()).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    k_fp8_buf.view(torch.uint8).index_copy_(2, pos_tensor, k_fp8.view(torch.uint8))
+    k_sc_buf.index_copy_(2, pos_tensor, k_sc)
+    k_tail_buf.index_copy_(2, pos_tensor, k_tail)
+    v_fp8_buf.view(torch.uint8).index_copy_(2, pos_tensor, v_fp8.view(torch.uint8))
+    v_sc_buf.index_copy_(2, pos_tensor, v_sc)
+
+
+@_write_fp8_vault_slot_op.register_fake
+def _write_fp8_vault_slot_fake(
+    k_v, v_v, pos_tensor, k_fp8_buf, k_sc_buf, k_tail_buf, v_fp8_buf, v_sc_buf
+) -> None:
+    return None
+
+
+def kairos_write_fp8_vault_slot(
+    k_v: torch.Tensor,
+    v_v: torch.Tensor,
+    pos_tensor: torch.Tensor,
+    k_fp8_buf: torch.Tensor,
+    k_sc_buf: torch.Tensor,
+    k_tail_buf: torch.Tensor,
+    v_fp8_buf: torch.Tensor,
+    v_sc_buf: torch.Tensor,
+) -> None:
+    """Single-kernel `torch.compile` + `CUDAGraph`-safe fused `124 FP8 + 4 BF16` Vault slot writer."""
+    _write_fp8_vault_slot_op(k_v, v_v, pos_tensor, k_fp8_buf, k_sc_buf, k_tail_buf, v_fp8_buf, v_sc_buf)
+
+
 @_gqa_decode_attn_fp8_hybrid_op.register_fake
 def _gqa_decode_attn_fp8_hybrid_fake(
     q: torch.Tensor,
