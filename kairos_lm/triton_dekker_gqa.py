@@ -1128,3 +1128,366 @@ def kairos_gqa_dekker_pack(
         n_kv_heads,
         d_head,
     )
+
+
+# ---------------------------------------------------------------------------
+# Fair, CUDAGraph-Safe Triton Split-K FlashDecoding (`BF16` & Hybrid `124 FP8 + 4 BF16` Vault)
+# ---------------------------------------------------------------------------
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _gqa_flash_decode_splitk_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        OP_ptr,
+        LSE_ptr,
+        stride_qb,
+        stride_qh,
+        stride_kb,
+        stride_kh,
+        stride_kn,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_ob,
+        stride_oh,
+        stride_os,
+        stride_lb,
+        stride_lh,
+        L,
+        sm_scale,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        G_PAD: tl.constexpr,
+        D: tl.constexpr,
+        S: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        USE_IEEE: tl.constexpr,
+    ):
+        pid_s = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = (pid_bh // H_KV).to(tl.int64)
+        hk = (pid_bh % H_KV).to(tl.int64)
+        s64 = pid_s.to(tl.int64)
+
+        blocks_total = tl.cdiv(L, BLOCK_N)
+        blocks_per_split = tl.cdiv(blocks_total, S)
+        start_n = pid_s * blocks_per_split * BLOCK_N
+        end_n = tl.minimum(start_n + blocks_per_split * BLOCK_N, L)
+
+        offs_g = tl.arange(0, G_PAD)
+        mask_g = offs_g < G
+        offs_d = tl.arange(0, D)
+        hq_idx = (hk * G + offs_g).to(tl.int64)
+
+        q_ptrs = Q_ptr + b * stride_qb + hq_idx[:, None] * stride_qh + offs_d[None, :]
+        q_mat = tl.load(q_ptrs, mask=mask_g[:, None], other=0.0)
+
+        m_i = tl.full([G_PAD], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([G_PAD], dtype=tl.float32)
+        acc = tl.zeros([G_PAD, D], dtype=tl.float32)
+
+        k_base = K_ptr + b * stride_kb + hk * stride_kh
+        v_base = V_ptr + b * stride_vb + hk * stride_vh
+
+        for n_blk in range(start_n, end_n, BLOCK_N):
+            offs_n = n_blk + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < end_n
+            offs_n64 = offs_n.to(tl.int64)
+            k_tile = tl.load(k_base + offs_n64[:, None] * stride_kn + offs_d[None, :], mask=mask_n[:, None], other=0.0)
+            if USE_IEEE:
+                qk = tl.dot(q_mat, tl.trans(k_tile), input_precision="ieee", out_dtype=tl.float32) * sm_scale
+            else:
+                qk = tl.dot(q_mat, tl.trans(k_tile), out_dtype=tl.float32) * sm_scale
+            qk = tl.where(mask_n[None, :], qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.where(m_i == -float("inf"), 0.0, tl.exp(m_i - m_new))
+            p = tl.exp(qk - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v_tile = tl.load(v_base + offs_n64[:, None] * stride_vn + offs_d[None, :], mask=mask_n[:, None], other=0.0)
+            if USE_IEEE:
+                pv = tl.dot(p.to(v_tile.dtype), v_tile, input_precision="ieee", out_dtype=tl.float32)
+            else:
+                pv = tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
+            acc = acc * alpha[:, None] + pv
+            m_i = m_new
+
+        valid = l_i > 0.0
+        o_out = tl.where(valid[:, None], acc / tl.maximum(l_i[:, None], 1e-20), 0.0)
+        lse_out = tl.where(valid, m_i + tl.log(tl.maximum(l_i, 1e-20)), -float("inf"))
+
+        o_ptrs = OP_ptr + b * stride_ob + hq_idx[:, None] * stride_oh + s64 * stride_os + offs_d[None, :]
+        l_ptrs = LSE_ptr + b * stride_lb + hq_idx * stride_lh + s64
+        tl.store(o_ptrs, o_out, mask=mask_g[:, None])
+        tl.store(l_ptrs, lse_out, mask=mask_g)
+
+    @triton.jit
+    def _gqa_flash_decode_splitk_fp8_hybrid_kernel(
+        Q_ptr,
+        KFP8_ptr,
+        KSC_ptr,
+        KTAIL_ptr,
+        VFP8_ptr,
+        VSC_ptr,
+        OP_ptr,
+        LSE_ptr,
+        stride_qb,
+        stride_qh,
+        stride_kfb,
+        stride_kfh,
+        stride_kfn,
+        stride_ksb,
+        stride_ksh,
+        stride_ksn,
+        stride_ktb,
+        stride_kth,
+        stride_ktn,
+        stride_vfb,
+        stride_vfh,
+        stride_vfn,
+        stride_vsb,
+        stride_vsh,
+        stride_vsn,
+        stride_ob,
+        stride_oh,
+        stride_os,
+        stride_lb,
+        stride_lh,
+        L,
+        sm_scale,
+        H_KV: tl.constexpr,
+        G: tl.constexpr,
+        G_PAD: tl.constexpr,
+        D: tl.constexpr,
+        D_C: tl.constexpr,
+        S: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Fused Split-K FlashDecoding directly over `D_C FP8 E4M3 + 4 BF16` Dekker Vault K & `FP8` V (zero dequant HBM!)."""
+        pid_s = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = (pid_bh // H_KV).to(tl.int64)
+        hk = (pid_bh % H_KV).to(tl.int64)
+        s64 = pid_s.to(tl.int64)
+
+        blocks_total = tl.cdiv(L, BLOCK_N)
+        blocks_per_split = tl.cdiv(blocks_total, S)
+        start_n = pid_s * blocks_per_split * BLOCK_N
+        end_n = tl.minimum(start_n + blocks_per_split * BLOCK_N, L)
+
+        offs_g = tl.arange(0, G_PAD)
+        mask_g = offs_g < G
+        offs_d = tl.arange(0, D)
+        is_c = offs_d < D_C
+        hq_idx = (hk * G + offs_g).to(tl.int64)
+
+        # Load content Q padded with 4 zeros (for TensorCore dot) + exact fp32 4-channel Dekker tail
+        q_row = Q_ptr + b * stride_qb + hq_idx * stride_qh
+        q_c = tl.load(q_row[:, None] + offs_d[None, :], mask=(mask_g[:, None] & is_c[None, :]), other=0.0).to(tl.bfloat16)
+        qt0 = tl.load(q_row + D_C + 0, mask=mask_g, other=0.0).to(tl.float32)
+        qt1 = tl.load(q_row + D_C + 1, mask=mask_g, other=0.0).to(tl.float32)
+        qt2 = tl.load(q_row + D_C + 2, mask=mask_g, other=0.0).to(tl.float32)
+        qt3 = tl.load(q_row + D_C + 3, mask=mask_g, other=0.0).to(tl.float32)
+
+        m_i = tl.full([G_PAD], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([G_PAD], dtype=tl.float32)
+        acc = tl.zeros([G_PAD, D], dtype=tl.float32)
+
+        kf_base = KFP8_ptr + b * stride_kfb + hk * stride_kfh
+        ks_base = KSC_ptr + b * stride_ksb + hk * stride_ksh
+        kt_base = KTAIL_ptr + b * stride_ktb + hk * stride_kth
+        vf_base = VFP8_ptr + b * stride_vfb + hk * stride_vfh
+        vs_base = VSC_ptr + b * stride_vsb + hk * stride_vsh
+
+        for n_blk in range(start_n, end_n, BLOCK_N):
+            offs_n = n_blk + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < end_n
+            offs_n64 = offs_n.to(tl.int64)
+
+            k_sc = tl.load(ks_base + offs_n64 * stride_ksn, mask=mask_n, other=0.0).to(tl.bfloat16)[:, None]
+            k_c = (
+                tl.load(kf_base + offs_n64[:, None] * stride_kfn + offs_d[None, :], mask=(mask_n[:, None] & is_c[None, :]), other=0.0)
+                .to(tl.bfloat16)
+                * k_sc
+            )
+            qk_c = tl.dot(q_c, tl.trans(k_c), out_dtype=tl.float32)
+
+            kt_off = kt_base + offs_n64 * stride_ktn
+            kt0 = tl.load(kt_off + 0, mask=mask_n, other=0.0).to(tl.float32)
+            kt1 = tl.load(kt_off + 1, mask=mask_n, other=0.0).to(tl.float32)
+            kt2 = tl.load(kt_off + 2, mask=mask_n, other=0.0).to(tl.float32)
+            kt3 = tl.load(kt_off + 3, mask=mask_n, other=0.0).to(tl.float32)
+            qk_t = qt0[:, None] * kt0[None, :] + qt1[:, None] * kt1[None, :] + qt2[:, None] * kt2[None, :] + qt3[:, None] * kt3[None, :]
+
+            qk = (qk_c + qk_t) * sm_scale
+            qk = tl.where(mask_n[None, :], qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.where(m_i == -float("inf"), 0.0, tl.exp(m_i - m_new))
+            p = tl.exp(qk - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+
+            v_sc = tl.load(vs_base + offs_n64 * stride_vsn, mask=mask_n, other=0.0).to(tl.bfloat16)[:, None]
+            v_tile = tl.load(vf_base + offs_n64[:, None] * stride_vfn + offs_d[None, :], mask=mask_n[:, None], other=0.0).to(tl.bfloat16) * v_sc
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile, out_dtype=tl.float32)
+            m_i = m_new
+
+        valid = l_i > 0.0
+        o_out = tl.where(valid[:, None], acc / tl.maximum(l_i[:, None], 1e-20), 0.0)
+        lse_out = tl.where(valid, m_i + tl.log(tl.maximum(l_i, 1e-20)), -float("inf"))
+
+        o_ptrs = OP_ptr + b * stride_ob + hq_idx[:, None] * stride_oh + s64 * stride_os + offs_d[None, :]
+        l_ptrs = LSE_ptr + b * stride_lb + hq_idx * stride_lh + s64
+        tl.store(o_ptrs, o_out, mask=mask_g[:, None])
+        tl.store(l_ptrs, lse_out, mask=mask_g)
+
+
+def _choose_decode_splits(B: int, H_kv: int, L: int, block_n: int = 64) -> int:
+    """Pick static Split-K factor saturating H100's 132 SMs (`~256` active blocks, power-of-two)."""
+    max_splits = max(1, (L + block_n - 1) // block_n)
+    target_blocks = 256
+    raw = max(1, (target_blocks + (B * H_kv) - 1) // max(1, B * H_kv))
+    # Round up to clean power of two in [1, 32]
+    s = 1
+    while s < raw and s < 32:
+        s *= 2
+    return min(s, max_splits)
+
+
+def kairos_gqa_decode_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    num_splits: int = 0,
+) -> torch.Tensor:
+    """Fair `CUDAGraph`-safe Split-K GQA FlashDecoding (`q`: `(B, H_q, 1, D)`, `k,v`: `(B, H_kv, L, D)`)."""
+    B, H_q, Tq, D = q.shape
+    H_kv = k.shape[1]
+    L = k.shape[2]
+    G = H_q // H_kv
+    if (not HAS_TRITON) or (not q.is_cuda) or Tq != 1 or D not in (64, 128) or L < 512:
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=(G > 1))
+
+    block_n = 64
+    S = num_splits if num_splits > 0 else _choose_decode_splits(B, H_kv, L, block_n=block_n)
+    g_pad = max(16, 1 << (G - 1).bit_length())
+    sm_scale = 1.0 / math.sqrt(float(D))
+
+    o_part = torch.empty((B, H_q, S, D), device=q.device, dtype=torch.float32)
+    lse_part = torch.empty((B, H_q, S), device=q.device, dtype=torch.float32)
+    grid = (S, B * H_kv)
+    _gqa_flash_decode_splitk_kernel[grid](
+        q,
+        k,
+        v,
+        o_part,
+        lse_part,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        o_part.stride(0),
+        o_part.stride(1),
+        o_part.stride(2),
+        lse_part.stride(0),
+        lse_part.stride(1),
+        L,
+        sm_scale,
+        H_KV=H_kv,
+        G=G,
+        G_PAD=g_pad,
+        D=D,
+        S=S,
+        BLOCK_N=block_n,
+        USE_IEEE=(q.dtype == torch.float32),
+        num_warps=4,
+        num_stages=2,
+    )
+    if S == 1:
+        return o_part.to(q.dtype)
+    w = torch.softmax(lse_part, dim=2).unsqueeze(-1)
+    return (o_part * w).sum(dim=2, keepdim=True).to(q.dtype)
+
+
+def kairos_gqa_decode_attn_fp8_hybrid(
+    q: torch.Tensor,
+    k_fp8: torch.Tensor,
+    k_scale: torch.Tensor,
+    k_tail: torch.Tensor,
+    v_fp8: torch.Tensor,
+    v_scale: torch.Tensor,
+    num_splits: int = 0,
+) -> torch.Tensor:
+    """Fused Split-K FlashDecoding over hybrid `D_C FP8 E4M3 + 4 BF16` Dekker Vault K & `FP8` V (zero HBM dequant!)."""
+    B, H_q, Tq, D = q.shape
+    H_kv = k_fp8.shape[1]
+    L = k_fp8.shape[2]
+    D_C = D - 4
+    G = H_q // H_kv
+    if (not HAS_TRITON) or (not q.is_cuda) or Tq != 1 or D not in (64, 128):
+        k_dq = torch.cat([k_fp8.to(q.dtype) * k_scale.to(q.dtype), k_tail.to(q.dtype)], dim=-1)
+        v_dq = v_fp8.to(q.dtype) * v_scale.to(q.dtype)
+        return torch.nn.functional.scaled_dot_product_attention(q, k_dq, v_dq, is_causal=False, enable_gqa=(G > 1))
+
+    block_n = 64
+    S = num_splits if num_splits > 0 else _choose_decode_splits(B, H_kv, L, block_n=block_n)
+    g_pad = max(16, 1 << (G - 1).bit_length())
+    sm_scale = 1.0 / math.sqrt(float(D))
+
+    o_part = torch.empty((B, H_q, S, D), device=q.device, dtype=torch.float32)
+    lse_part = torch.empty((B, H_q, S), device=q.device, dtype=torch.float32)
+    grid = (S, B * H_kv)
+    _gqa_flash_decode_splitk_fp8_hybrid_kernel[grid](
+        q,
+        k_fp8,
+        k_scale,
+        k_tail,
+        v_fp8,
+        v_scale,
+        o_part,
+        lse_part,
+        q.stride(0),
+        q.stride(1),
+        k_fp8.stride(0),
+        k_fp8.stride(1),
+        k_fp8.stride(2),
+        k_scale.stride(0),
+        k_scale.stride(1),
+        k_scale.stride(2),
+        k_tail.stride(0),
+        k_tail.stride(1),
+        k_tail.stride(2),
+        v_fp8.stride(0),
+        v_fp8.stride(1),
+        v_fp8.stride(2),
+        v_scale.stride(0),
+        v_scale.stride(1),
+        v_scale.stride(2),
+        o_part.stride(0),
+        o_part.stride(1),
+        o_part.stride(2),
+        lse_part.stride(0),
+        lse_part.stride(1),
+        L,
+        sm_scale,
+        H_KV=H_kv,
+        G=G,
+        G_PAD=g_pad,
+        D=D,
+        D_C=D_C,
+        S=S,
+        BLOCK_N=block_n,
+        num_warps=4,
+        num_stages=2,
+    )
+    if S == 1:
+        return o_part.to(q.dtype)
+    w = torch.softmax(lse_part, dim=2).unsqueeze(-1)
+    return (o_part * w).sum(dim=2, keepdim=True).to(q.dtype)

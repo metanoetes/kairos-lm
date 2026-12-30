@@ -43,7 +43,12 @@ from .clock_ops import (
     chunked_ema_prev_scan,
 )
 from .model import _chunked_exact_sdpa_audit, _sdpa_block_local, _sdpa_true_swa
-from .triton_dekker_gqa import _S_BF16_MAP, kairos_gqa_dekker_pack
+from .triton_dekker_gqa import (
+    _S_BF16_MAP,
+    kairos_gqa_decode_attn,
+    kairos_gqa_decode_attn_fp8_hybrid,
+    kairos_gqa_dekker_pack,
+)
 
 
 def _shift_conv4_step(
@@ -657,6 +662,7 @@ class KairosV05Attention(nn.Module):
         fixed_vault_len: Optional[int] = None,
         v_0: Optional[torch.Tensor] = None,
         return_v: bool = False,
+        use_splitk_decode: bool = True,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Exact `T=1` streaming & `CUDAGraph`-capturable decode step (`x_norm`: `(B, 1, D)`).
 
@@ -695,9 +701,12 @@ class KairosV05Attention(nn.Module):
                 k_buf[:, :, pos_idx : pos_idx + 1].copy_(k_rot)
                 v_buf[:, :, pos_idx : pos_idx + 1].copy_(v_t)
                 kv_len = pos_idx + 1
-            attn_out = F.scaled_dot_product_attention(
-                q_rot, k_buf[:, :, :kv_len], v_buf[:, :, :kv_len], is_causal=False, enable_gqa=(G > 1)
-            )
+            if use_splitk_decode and q_rot.is_cuda:
+                attn_out = kairos_gqa_decode_attn(q_rot, k_buf[:, :, :kv_len], v_buf[:, :, :kv_len])
+            else:
+                attn_out = F.scaled_dot_product_attention(
+                    q_rot, k_buf[:, :, :kv_len], v_buf[:, :, :kv_len], is_causal=False, enable_gqa=(G > 1)
+                )
             out = self._apply_arbitration_and_consult(x_norm, attn_out)
             return self.o_proj(out.transpose(1, 2).contiguous().view(B, 1, D)), (v_t if return_v else None)
 
@@ -796,7 +805,10 @@ class KairosV05Attention(nn.Module):
                 v_ring[:, :, slot_i : slot_i + 1].copy_(v_t)
                 eff_len = min(pos_idx + 1, W)
                 k_use, v_use = k_ring[:, :, :eff_len], v_ring[:, :, :eff_len]
-            attn_out = F.scaled_dot_product_attention(q_pk, k_use, v_use, is_causal=False, enable_gqa=(G > 1))
+            if use_splitk_decode and q_pk.is_cuda:
+                attn_out = kairos_gqa_decode_attn(q_pk, k_use, v_use)
+            else:
+                attn_out = F.scaled_dot_product_attention(q_pk, k_use, v_use, is_causal=False, enable_gqa=(G > 1))
         else:
             # L2+: Split Vault (hk=0, global) + Ring Non-Vault (hk=1..H_kv-1, W=2048 zero-mask ring!)
             q_all = self.w_q(x_norm).squeeze(1)  # (B, H_q * d_c)
@@ -821,18 +833,49 @@ class KairosV05Attention(nn.Module):
                 qv_norm, kv_norm, clk_ch, lam_vq, self.lam_ref_kv[:1], apply_rope=False, ssm_q=ssm_v, n_nope_local=self.n_nope_q
             )
 
-            k_vbuf, v_vbuf = layer_cache["k_vault"], layer_cache["v_vault"]
-            if pos_tensor is not None:
-                k_vbuf.index_copy_(2, pos_tensor, k_v_pk)
-                v_vbuf.index_copy_(2, pos_tensor, v_t[:, :1])
-                v_len = fixed_vault_len if fixed_vault_len is not None else (pos_idx + 1)
+            if "k_vault_fp8" in layer_cache:
+                kf8_t, ksc_t, kt_t = quantize_hybrid_fp8_bf16_k(k_v_pk)
+                vf8_t, vsc_t = quantize_fp8_v(v_t[:, :1])
+                kf8_buf, ksc_buf, kt_buf = layer_cache["k_vault_fp8"], layer_cache["k_vault_scale"], layer_cache["k_vault_tail"]
+                vf8_buf, vsc_buf = layer_cache["v_vault_fp8"], layer_cache["v_vault_scale"]
+                if pos_tensor is not None:
+                    kf8_buf.view(torch.uint8).index_copy_(2, pos_tensor, kf8_t.view(torch.uint8))
+                    ksc_buf.index_copy_(2, pos_tensor, ksc_t)
+                    kt_buf.index_copy_(2, pos_tensor, kt_t)
+                    vf8_buf.view(torch.uint8).index_copy_(2, pos_tensor, vf8_t.view(torch.uint8))
+                    vsc_buf.index_copy_(2, pos_tensor, vsc_t)
+                    v_len = fixed_vault_len if fixed_vault_len is not None else (pos_idx + 1)
+                else:
+                    kf8_buf[:, :, pos_idx : pos_idx + 1].copy_(kf8_t)
+                    ksc_buf[:, :, pos_idx : pos_idx + 1].copy_(ksc_t)
+                    kt_buf[:, :, pos_idx : pos_idx + 1].copy_(kt_t)
+                    vf8_buf[:, :, pos_idx : pos_idx + 1].copy_(vf8_t)
+                    vsc_buf[:, :, pos_idx : pos_idx + 1].copy_(vsc_t)
+                    v_len = pos_idx + 1
+                out_v = kairos_gqa_decode_attn_fp8_hybrid(
+                    q_v_pk,
+                    kf8_buf[:, :, :v_len],
+                    ksc_buf[:, :, :v_len],
+                    kt_buf[:, :, :v_len],
+                    vf8_buf[:, :, :v_len],
+                    vsc_buf[:, :, :v_len],
+                )
             else:
-                k_vbuf[:, :, pos_idx : pos_idx + 1].copy_(k_v_pk)
-                v_vbuf[:, :, pos_idx : pos_idx + 1].copy_(v_t[:, :1])
-                v_len = pos_idx + 1
-            out_v = F.scaled_dot_product_attention(
-                q_v_pk, k_vbuf[:, :, :v_len], v_vbuf[:, :, :v_len], is_causal=False, enable_gqa=(G > 1)
-            )
+                k_vbuf, v_vbuf = layer_cache["k_vault"], layer_cache["v_vault"]
+                if pos_tensor is not None:
+                    k_vbuf.index_copy_(2, pos_tensor, k_v_pk)
+                    v_vbuf.index_copy_(2, pos_tensor, v_t[:, :1])
+                    v_len = fixed_vault_len if fixed_vault_len is not None else (pos_idx + 1)
+                else:
+                    k_vbuf[:, :, pos_idx : pos_idx + 1].copy_(k_v_pk)
+                    v_vbuf[:, :, pos_idx : pos_idx + 1].copy_(v_t[:, :1])
+                    v_len = pos_idx + 1
+                if use_splitk_decode and q_v_pk.is_cuda:
+                    out_v = kairos_gqa_decode_attn(q_v_pk, k_vbuf[:, :, :v_len], v_vbuf[:, :, :v_len])
+                else:
+                    out_v = F.scaled_dot_product_attention(
+                        q_v_pk, k_vbuf[:, :, :v_len], v_vbuf[:, :, :v_len], is_causal=False, enable_gqa=(G > 1)
+                    )
 
             # 2. Ring Non-Vault (hk=1..H_kv-1) step — ZERO mask!
             raw_g = torch.sigmoid(self.clock.lin_gate(x_norm).float()).squeeze(1)  # (B, n_nv_kv)
@@ -860,7 +903,10 @@ class KairosV05Attention(nn.Module):
                 v_ring[:, :, slot_i : slot_i + 1].copy_(v_t[:, 1:])
                 eff_len = min(pos_idx + 1, W)
                 k_use, v_use = k_ring[:, :, :eff_len], v_ring[:, :, :eff_len]
-            out_nv = F.scaled_dot_product_attention(q_nv_pk, k_use, v_use, is_causal=False, enable_gqa=(G > 1))
+            if use_splitk_decode and q_nv_pk.is_cuda:
+                out_nv = kairos_gqa_decode_attn(q_nv_pk, k_use, v_use)
+            else:
+                out_nv = F.scaled_dot_product_attention(q_nv_pk, k_use, v_use, is_causal=False, enable_gqa=(G > 1))
             attn_out = torch.cat([out_v, out_nv], dim=1)
 
         out = self._apply_arbitration_and_consult(x_norm, attn_out)
@@ -926,6 +972,7 @@ class KairosV05Block(nn.Module):
         fixed_vault_len: Optional[int] = None,
         v_0: Optional[torch.Tensor] = None,
         return_v: bool = False,
+        use_splitk_decode: bool = True,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         h, v_out = self.mixer.forward_decode_step(
             self.norm1(x),
@@ -935,6 +982,7 @@ class KairosV05Block(nn.Module):
             fixed_vault_len=fixed_vault_len,
             v_0=v_0,
             return_v=return_v,
+            use_splitk_decode=use_splitk_decode,
         )
         x = x + h
         x = x + self.mlp(self.norm2(x))
@@ -1145,17 +1193,25 @@ class KairosV05LM(nn.Module):
         input_ids: torch.Tensor,
         targets: Optional[torch.Tensor] = None,
         return_diagnostics: bool = False,
-        vf_prob_override: Optional[float] = None,
+        vf_prob_override: Optional[float | torch.Tensor] = None,
         logits_positions: Optional[torch.Tensor] = None,
         last_only: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[List[Dict[str, torch.Tensor]]]]:
         x = self.tok_emb(input_ids)
-        vf_prob = self.cfg.vault_forcing_prob if vf_prob_override is None else float(vf_prob_override)
         vf_mask_bool: Optional[torch.Tensor] = None
-        if self.training and vf_prob > 0.0 and self.cfg.arch == "kairos_v05":
-            vf_mask_bool = (
-                torch.rand((input_ids.shape[0], 1, 1), device=input_ids.device, dtype=torch.float32) < vf_prob
-            )
+        if self.training and self.cfg.arch == "kairos_v05":
+            if isinstance(vf_prob_override, torch.Tensor):
+                # 0-D tensor path: 0 Dynamo recompiles across WSD VF anneal!
+                vf_mask_bool = (
+                    torch.rand((input_ids.shape[0], 1, 1), device=input_ids.device, dtype=torch.float32)
+                    < vf_prob_override.to(device=input_ids.device, dtype=torch.float32)
+                )
+            else:
+                vf_prob = self.cfg.vault_forcing_prob if vf_prob_override is None else float(vf_prob_override)
+                if vf_prob > 0.0:
+                    vf_mask_bool = (
+                        torch.rand((input_ids.shape[0], 1, 1), device=input_ids.device, dtype=torch.float32) < vf_prob
+                    )
         diags: Optional[List[Dict[str, torch.Tensor]]] = [] if return_diagnostics else None
         v_0: Optional[torch.Tensor] = None
         for li, blk in enumerate(self.blocks):
@@ -1224,6 +1280,7 @@ class KairosV05LM(nn.Module):
         max_vault_len: int,
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
+        vault_fp8: bool = False,
     ) -> Dict[str, Any]:
         """Allocate exact `Kairos-Serve` static KV + ring + shift-conv + clock cache for `T=1` & `CUDAGraph` decode."""
         Dh = self.cfg.d_model // self.cfg.n_q_heads
@@ -1249,19 +1306,33 @@ class KairosV05LM(nn.Module):
                     }
                 )
             else:
-                layers.append(
-                    {
-                        "k_vault": torch.zeros((batch_size, 1, max_vault_len, Dh), device=device, dtype=dtype),
-                        "v_vault": torch.zeros((batch_size, 1, max_vault_len, Dh), device=device, dtype=dtype),
-                        "k_ring": torch.zeros((batch_size, H_kv - 1, W, Dh), device=device, dtype=dtype),
-                        "v_ring": torch.zeros((batch_size, H_kv - 1, W, Dh), device=device, dtype=dtype),
-                        "q_v_hist": torch.zeros((batch_size, 3, mx.n_vault_q * mx.d_c), device=device, dtype=dtype),
-                        "k_v_hist": torch.zeros((batch_size, 3, mx.n_vault_kv * mx.d_c), device=device, dtype=dtype),
-                        "chron_ema": torch.zeros((batch_size, 1, mx.chron_clock.d_gate), device=device, dtype=torch.float32),
-                        "chron_raw_clock": torch.zeros((batch_size, 1), device=device, dtype=torch.float32),
-                        "nv_clock": torch.zeros((batch_size, H_kv - 1), device=device, dtype=torch.float32),
-                    }
-                )
+                entry: Dict[str, Any] = {
+                    "k_ring": torch.zeros((batch_size, H_kv - 1, W, Dh), device=device, dtype=dtype),
+                    "v_ring": torch.zeros((batch_size, H_kv - 1, W, Dh), device=device, dtype=dtype),
+                    "q_v_hist": torch.zeros((batch_size, 3, mx.n_vault_q * mx.d_c), device=device, dtype=dtype),
+                    "k_v_hist": torch.zeros((batch_size, 3, mx.n_vault_kv * mx.d_c), device=device, dtype=dtype),
+                    "chron_ema": torch.zeros((batch_size, 1, mx.chron_clock.d_gate), device=device, dtype=torch.float32),
+                    "chron_raw_clock": torch.zeros((batch_size, 1), device=device, dtype=torch.float32),
+                    "nv_clock": torch.zeros((batch_size, H_kv - 1), device=device, dtype=torch.float32),
+                }
+                if vault_fp8:
+                    entry.update(
+                        {
+                            "k_vault_fp8": torch.zeros((batch_size, 1, max_vault_len, Dh - 4), device=device, dtype=torch.float8_e4m3fn),
+                            "k_vault_scale": torch.ones((batch_size, 1, max_vault_len, 1), device=device, dtype=torch.bfloat16),
+                            "k_vault_tail": torch.zeros((batch_size, 1, max_vault_len, 4), device=device, dtype=torch.bfloat16),
+                            "v_vault_fp8": torch.zeros((batch_size, 1, max_vault_len, Dh), device=device, dtype=torch.float8_e4m3fn),
+                            "v_vault_scale": torch.ones((batch_size, 1, max_vault_len, 1), device=device, dtype=torch.bfloat16),
+                        }
+                    )
+                else:
+                    entry.update(
+                        {
+                            "k_vault": torch.zeros((batch_size, 1, max_vault_len, Dh), device=device, dtype=dtype),
+                            "v_vault": torch.zeros((batch_size, 1, max_vault_len, Dh), device=device, dtype=dtype),
+                        }
+                    )
+                layers.append(entry)
         return {"pos": 0, "layers": layers}
 
     @torch.no_grad()
@@ -1271,6 +1342,7 @@ class KairosV05LM(nn.Module):
         cache: Dict[str, Any],
         pos_tensor: Optional[torch.Tensor] = None,
         fixed_vault_len: Optional[int] = None,
+        use_splitk_decode: bool = True,
     ) -> torch.Tensor:
         """Execute ONE `T=1` streaming / `CUDAGraph` step (`token_ids`: `(B, 1)` -> logits `(B, 1, V)`)."""
         pos_idx = int(cache["pos"])
@@ -1286,6 +1358,7 @@ class KairosV05LM(nn.Module):
                 fixed_vault_len=fixed_vault_len,
                 v_0=v_0,
                 return_v=want_v,
+                use_splitk_decode=use_splitk_decode,
             )
             if want_v:
                 v_0 = v_out

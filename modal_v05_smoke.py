@@ -120,35 +120,51 @@ def _bench_train_350m(arch: str, arb_mode: str = "none", seq_len: int = 4096, ba
 
     x = torch.randint(0, cfg.vocab_size, (batch_size, seq_len), device="cuda")
     y = torch.randint(0, cfg.vocab_size, (batch_size, seq_len), device="cuda")
+    vf_prob_t = torch.tensor(0.30, device="cuda", dtype=torch.float32)
 
-    # Warmup (compile) + 12 real Muon-Kairos steps to verify loss drops cleanly with 0 NaNs
-    losses = []
+    # Warmup using the EXACT same tensor vf_prob_t signature (0 Dynamo recompiles across WSD!)
     for st in range(1, 5):
+        vf_prob_t.fill_(0.30 if st < 4 else 0.15)
         opt.zero_grad()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            _, loss, _ = comp(x, targets=y)
+            _, loss, _ = comp(x, targets=y, vf_prob_override=vf_prob_t)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        apply_norm_aware_logit_clip_(model, max_seq_len=seq_len, tau_clip=80.0)
+        apply_norm_aware_logit_clip_(model, max_seq_len=seq_len, tau_clip=80.0, return_stats=False)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
 
-    t0 = time.perf_counter()
-    n_iters = 10
-    for st in range(1, n_iters + 1):
-        lr_sc, vf_p = wsd_lr_and_vf_prob(st, 100, base_vf_prob=0.30)
-        opt.set_lr_scale(lr_sc)
+    # 1. Pure compiled fwd+bwd throughput (apples-to-apples with Phase-0 benchmark_throughput)
+    t_fb0 = time.perf_counter()
+    n_fb = 12
+    for _ in range(n_fb):
         opt.zero_grad()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            _, loss, _ = comp(x, targets=y, vf_prob_override=vf_p)
+            _, loss, _ = comp(x, targets=y, vf_prob_override=vf_prob_t)
+        loss.backward()
+    torch.cuda.synchronize()
+    fb_tps = round((batch_size * seq_len * n_fb) / max(1e-6, time.perf_counter() - t_fb0), 1)
+
+    # 2. Full end-to-end training step throughput (fwd + bwd + clip + batched Muon-Kairos + zero-sync Norm-Aware Clip)
+    losses = []
+    t0 = time.perf_counter()
+    n_iters = 15
+    for st in range(1, n_iters + 1):
+        lr_sc, vf_p = wsd_lr_and_vf_prob(st, 20, base_vf_prob=0.30)  # exercises live WSD VF anneal 0.30 -> 0.0!
+        opt.set_lr_scale(lr_sc)
+        vf_prob_t.fill_(vf_p)
+        opt.zero_grad()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            _, loss, _ = comp(x, targets=y, vf_prob_override=vf_prob_t)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        clip_st = apply_norm_aware_logit_clip_(model, max_seq_len=seq_len, tau_clip=80.0)
-        lv = float(loss.item())
-        assert math.isfinite(lv), f"NaN loss on {arch} step {st}"
-        losses.append(round(lv, 4))
+        clip_st = apply_norm_aware_logit_clip_(model, max_seq_len=seq_len, tau_clip=80.0, return_stats=(st == n_iters))
+        if st in (1, n_iters):
+            lv = float(loss.item())
+            assert math.isfinite(lv), f"NaN loss on {arch} step {st}"
+            losses.append(round(lv, 4))
     torch.cuda.synchronize()
     dt = max(1e-6, time.perf_counter() - t0)
     tps = round((batch_size * seq_len * n_iters) / dt, 1)
@@ -157,17 +173,20 @@ def _bench_train_350m(arch: str, arb_mode: str = "none", seq_len: int = 4096, ba
         "params": model.count_parameters(),
         "seq_len": seq_len,
         "batch_size": batch_size,
-        "tok_per_sec": tps,
+        "fwd_bwd_tok_per_sec": fb_tps,
+        "full_step_tok_per_sec": tps,
         "peak_vram_gb": peak_gb,
         "muon_tensors": len(opt.muon_names),
+        "muon_buckets": len(opt._muon_buckets),
         "adam_tensors": len(opt.adam_names),
-        "losses": losses,
+        "loss_start_end": losses,
         "max_logit_bound": clip_st["max_logit_bound"],
         "serving_b32_64k": model.serving_memory_bytes(32, 65536, 2048),
     }
     print(
         f"  [350M {arch}/{arb_mode}] params={out['params']:,} | T={seq_len} (B={batch_size}) | "
-        f"{tps:,.1f} tok/s | {peak_gb:.2f} GB | loss {losses[0]} -> {losses[-1]} | Lmax={clip_st['max_logit_bound']}",
+        f"fwd+bwd={fb_tps:,.1f} tok/s | full_step={tps:,.1f} tok/s | {peak_gb:.2f} GB | "
+        f"loss {losses[0]} -> {losses[-1]} | Lmax={clip_st['max_logit_bound']}",
         flush=True,
     )
     del comp, model, opt
@@ -176,7 +195,9 @@ def _bench_train_350m(arch: str, arb_mode: str = "none", seq_len: int = 4096, ba
 
 
 @torch.no_grad()
-def _bench_1p2b_cudagraph_decode(arch: str, batch_size: int, kv_len: int = 65536, n_steps: int = 100) -> Dict[str, Any]:
+def _bench_1p2b_cudagraph_decode(
+    arch: str, batch_size: int, kv_len: int = 65536, n_steps: int = 100, vault_fp8: bool = False
+) -> Dict[str, Any]:
     from kairos_lm.v05_gqa import KairosV05LM, preset_v05_config
 
     cfg = preset_v05_config("1.2b", arch=arch, chron_decay="linear", arb_mode="delta_consult" if arch == "kairos_v05" else "none")
@@ -186,11 +207,15 @@ def _bench_1p2b_cudagraph_decode(arch: str, batch_size: int, kv_len: int = 65536
             p.data = p.data.float()
 
     torch.cuda.reset_peak_memory_stats()
-    cache = model.init_decode_cache(batch_size, max_vault_len=kv_len + 4, device="cuda", dtype=torch.bfloat16)
+    cache = model.init_decode_cache(
+        batch_size, max_vault_len=kv_len + 4, device="cuda", dtype=torch.bfloat16, vault_fp8=vault_fp8
+    )
     for lcache in cache["layers"]:
         for kname in ("k_full", "v_full", "k_vault", "v_vault", "k_ring", "v_ring"):
             if kname in lcache:
                 lcache[kname].normal_(0.0, 0.02)
+        if "k_vault_tail" in lcache:
+            lcache["k_vault_tail"].normal_(0.0, 0.02)
         if "chron_raw_clock" in lcache:
             lcache["chron_raw_clock"].fill_(kv_len * 0.35)
         if "nv_clock" in lcache:
@@ -202,7 +227,9 @@ def _bench_1p2b_cudagraph_decode(arch: str, batch_size: int, kv_len: int = 65536
 
     def _step() -> torch.Tensor:
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            return model.forward_decode_step(static_tok, cache, pos_tensor=pos_dev, fixed_vault_len=kv_len + 1)
+            return model.forward_decode_step(
+                static_tok, cache, pos_tensor=pos_dev, fixed_vault_len=kv_len + 1, use_splitk_decode=True
+            )
 
     s_warm = torch.cuda.Stream()
     s_warm.wait_stream(torch.cuda.current_stream())
@@ -226,18 +253,20 @@ def _bench_1p2b_cudagraph_decode(arch: str, batch_size: int, kv_len: int = 65536
     peak_gb = round(torch.cuda.max_memory_allocated() / (1024.0 ** 3), 2)
     ms_step = round((dt * 1000.0) / n_steps, 3)
     tok_s = round((batch_size * n_steps) / dt, 1)
+    tag = f"{arch}_fp8v" if vault_fp8 else arch
     res = {
-        "arch": arch,
+        "arch": tag,
         "params": model.count_parameters(),
         "batch_size": batch_size,
         "kv_len": kv_len,
+        "vault_fp8": vault_fp8,
         "ms_per_step": ms_step,
         "tok_per_sec": tok_s,
         "peak_vram_gb": peak_gb,
         "serving_theoretical_b32_64k": model.serving_memory_bytes(32, 65536, 2048),
     }
     print(
-        f"  [1.2B DECODE {arch:12s}] B={batch_size:2d}, KV={kv_len:5d} | {ms_step:6.3f} ms/step | "
+        f"  [1.2B DECODE {tag:17s}] B={batch_size:2d}, KV={kv_len:5d} | {ms_step:6.3f} ms/step | "
         f"{tok_s:8,.1f} tok/s | peak_vram={peak_gb:5.2f} GB",
         flush=True,
     )
@@ -248,11 +277,12 @@ def _bench_1p2b_cudagraph_decode(arch: str, batch_size: int, kv_len: int = 65536
 
 @torch.no_grad()
 def _audit_64k_hybrid_fp8_vault() -> Dict[str, float]:
-    """Prove 124 FP8 E4M3 + 4 BF16 Dekker Vault preserves >=0.999 attention output cosine at T=65,536 (vs naive all-FP8)."""
+    """Prove BF16 Split-K + Fused `124 FP8 E4M3 + 4 BF16` Split-K Vault preserve >=0.999 cosine at T=65,536."""
+    from kairos_lm.triton_dekker_gqa import kairos_gqa_decode_attn, kairos_gqa_decode_attn_fp8_hybrid
     from kairos_lm.v05_gqa import dequantize_fp8_v, dequantize_hybrid_fp8_bf16_k, quantize_fp8_v, quantize_hybrid_fp8_bf16_k
 
     torch.manual_seed(11)
-    B, Hq, Hkv, T, Dh = 1, 4, 1, 65536, 128
+    B, Hq, Hkv, T, Dh = 2, 4, 1, 65536, 128
     d_c = Dh - 4
     s_bf16 = float(torch.tensor(float(Dh) ** 0.25, dtype=torch.bfloat16).item())
     z_scale = math.sqrt(float(Dh)) / s_bf16
@@ -280,11 +310,13 @@ def _audit_64k_hybrid_fp8_vault() -> Dict[str, float]:
     q_bf16 = torch.cat([q_c, q_tail], dim=-1)
 
     y_ref = F.scaled_dot_product_attention(q_bf16, k_bf16, v_bf16, is_causal=False, enable_gqa=True)
+    y_splitk_bf16 = kairos_gqa_decode_attn(q_bf16, k_bf16, v_bf16)
 
-    # Hybrid 124 FP8 + 4 BF16
+    # Fused Triton Hybrid 124 FP8 + 4 BF16 (ZERO HBM dequantization buffer!)
     kf8, ksc, kt = quantize_hybrid_fp8_bf16_k(k_bf16)
     vf8, vsc = quantize_fp8_v(v_bf16)
-    y_hyb = F.scaled_dot_product_attention(
+    y_hyb_fused = kairos_gqa_decode_attn_fp8_hybrid(q_bf16, kf8, ksc, kt, vf8, vsc)
+    y_hyb_ref = F.scaled_dot_product_attention(
         q_bf16, dequantize_hybrid_fp8_bf16_k(kf8, ksc, kt), dequantize_fp8_v(vf8, vsc), is_causal=False, enable_gqa=True
     )
 
@@ -293,11 +325,24 @@ def _audit_64k_hybrid_fp8_vault() -> Dict[str, float]:
     k_naive = (k_bf16.float() / k_sc_all.float()).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).to(torch.bfloat16) * k_sc_all
     y_naive = F.scaled_dot_product_attention(q_bf16, k_naive, dequantize_fp8_v(vf8, vsc), is_causal=False, enable_gqa=True)
 
-    cos_hyb = float(F.cosine_similarity(y_ref.float().flatten(), y_hyb.float().flatten(), dim=0).item())
+    cos_splitk = float(F.cosine_similarity(y_ref.float().flatten(), y_splitk_bf16.float().flatten(), dim=0).item())
+    cos_hyb_fused = float(F.cosine_similarity(y_ref.float().flatten(), y_hyb_fused.float().flatten(), dim=0).item())
+    cos_hyb_vs_ref = float(F.cosine_similarity(y_hyb_ref.float().flatten(), y_hyb_fused.float().flatten(), dim=0).item())
     cos_naive = float(F.cosine_similarity(y_ref.float().flatten(), y_naive.float().flatten(), dim=0).item())
-    print(f"  [64k VAULT FP8 AUDIT] hybrid_124fp8_4bf16 cos={cos_hyb:.6f} vs naive_all128_fp8 cos={cos_naive:.6f}", flush=True)
-    assert cos_hyb >= 0.998, f"Hybrid FP8 cosine regression: {cos_hyb}"
-    return {"hybrid_124fp8_4bf16_cos": round(cos_hyb, 6), "naive_all128_fp8_cos": round(cos_naive, 6)}
+    print(
+        f"  [64k SPLIT-K & FP8 AUDIT] splitk_bf16 cos={cos_splitk:.6f} | "
+        f"fused_124fp8_4bf16 cos={cos_hyb_fused:.6f} (vs dequant ref={cos_hyb_vs_ref:.6f}) | "
+        f"naive_all128_fp8 cos={cos_naive:.6f}",
+        flush=True,
+    )
+    assert cos_splitk >= 0.9999, f"Split-K BF16 parity regression: {cos_splitk}"
+    assert cos_hyb_fused >= 0.998 and cos_hyb_vs_ref >= 0.9995, f"Fused Hybrid FP8 parity regression: {cos_hyb_fused}"
+    return {
+        "splitk_bf16_cos": round(cos_splitk, 6),
+        "fused_hybrid_124fp8_4bf16_cos": round(cos_hyb_fused, 6),
+        "fused_vs_dequant_ref_cos": round(cos_hyb_vs_ref, 6),
+        "naive_all128_fp8_cos": round(cos_naive, 6),
+    }
 
 
 @app.function(image=gpu_image, gpu="H100", timeout=1200)
@@ -331,16 +376,26 @@ def run_v05_smoke_h100() -> Dict[str, Any]:
         "rope_gqa_v05": _bench_train_350m("rope_gqa_v05", arb_mode="none", seq_len=4096, batch_size=4),
     }
 
-    # 4. Live 1.2B (16:4 GQA, d_head=128) CUDAGraph T=1 decode at 64k!
+    # 4. Live 1.2B (16:4 GQA, d_head=128) FAIR Split-K CUDAGraph T=1 decode at 64k!
     decode_1p2b = {
-        "kairos_v05_b16_64k": _bench_1p2b_cudagraph_decode("kairos_v05", batch_size=16, kv_len=65536, n_steps=100),
-        "rope_gqa_v05_b16_64k": _bench_1p2b_cudagraph_decode("rope_gqa_v05", batch_size=16, kv_len=65536, n_steps=100),
-        "kairos_v05_b32_64k": _bench_1p2b_cudagraph_decode("kairos_v05", batch_size=32, kv_len=65536, n_steps=100),
+        "kairos_v05_b16_64k": _bench_1p2b_cudagraph_decode("kairos_v05", batch_size=16, kv_len=65536, n_steps=100, vault_fp8=False),
+        "rope_gqa_v05_b16_64k": _bench_1p2b_cudagraph_decode("rope_gqa_v05", batch_size=16, kv_len=65536, n_steps=100, vault_fp8=False),
+        "kairos_v05_b32_64k": _bench_1p2b_cudagraph_decode("kairos_v05", batch_size=32, kv_len=65536, n_steps=100, vault_fp8=False),
+        "kairos_v05_fp8v_b16_64k": _bench_1p2b_cudagraph_decode("kairos_v05", batch_size=16, kv_len=65536, n_steps=100, vault_fp8=True),
+        "kairos_v05_fp8v_b32_64k": _bench_1p2b_cudagraph_decode("kairos_v05", batch_size=32, kv_len=65536, n_steps=100, vault_fp8=True),
+        "kairos_v05_fp8v_b64_64k": _bench_1p2b_cudagraph_decode("kairos_v05", batch_size=64, kv_len=65536, n_steps=100, vault_fp8=True),
     }
     speedup_b16 = round(
         decode_1p2b["rope_gqa_v05_b16_64k"]["ms_per_step"] / max(1e-6, decode_1p2b["kairos_v05_b16_64k"]["ms_per_step"]), 2
     )
-    print(f"=== 1.2B B=16 64k LIVE CUDAGRAPH DECODE SPEEDUP: {speedup_b16:.2f}x (and B=32 64k fits in {decode_1p2b['kairos_v05_b32_64k']['peak_vram_gb']} GB where RoPE OOMs 80GB!) ===", flush=True)
+    speedup_b16_fp8 = round(
+        decode_1p2b["rope_gqa_v05_b16_64k"]["ms_per_step"] / max(1e-6, decode_1p2b["kairos_v05_fp8v_b16_64k"]["ms_per_step"]), 2
+    )
+    print(
+        f"=== 1.2B B=16 64k FAIR SPLIT-K CUDAGRAPH SPEEDUP: {speedup_b16:.2f}x (BF16) / {speedup_b16_fp8:.2f}x (124FP8+4BF16 Vault) | "
+        f"B=64 64k (4.2M ctx tok!) fits in {decode_1p2b['kairos_v05_fp8v_b64_64k']['peak_vram_gb']} GB ===",
+        flush=True,
+    )
 
     el = round(time.time() - t0, 1)
     return {
@@ -349,7 +404,8 @@ def run_v05_smoke_h100() -> Dict[str, Any]:
         "fp8_64k_audit": fp8_audit,
         "train_350m_T4096_muon": train_350m,
         "decode_1p2b_64k_cudagraph": decode_1p2b,
-        "decode_b16_64k_speedup": speedup_b16,
+        "decode_b16_64k_speedup_bf16": speedup_b16,
+        "decode_b16_64k_speedup_fp8v": speedup_b16_fp8,
         "elapsed_s": el,
         "est_usd": round(el * H100_RATE_PER_SEC, 4),
     }

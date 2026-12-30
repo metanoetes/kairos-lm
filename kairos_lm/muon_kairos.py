@@ -53,6 +53,26 @@ def newton_schulz_5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch
     return X.to(G.dtype)
 
 
+def newton_schulz_5_batched(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
+    """Batched quintic Newton-Schulz orthogonalization over `(K, M, N)` same-shape 2D projections via `bmm`."""
+    assert G.ndim == 3
+    a, b, c = 3.4445, -4.7750, 2.0315
+    work_dtype = torch.bfloat16 if G.is_cuda else torch.float32
+    X = G.to(work_dtype)
+    transposed = X.shape[1] > X.shape[2]
+    if transposed:
+        X = X.transpose(1, 2).contiguous()
+    norms = X.float().flatten(1).norm(dim=1).clamp(min=eps).view(X.shape[0], 1, 1).to(work_dtype)
+    X = X / norms
+    for _ in range(steps):
+        A = torch.bmm(X, X.transpose(1, 2))
+        B = b * A + c * torch.bmm(A, A)
+        X = a * X + torch.bmm(B, X)
+    if transposed:
+        X = X.transpose(1, 2)
+    return X.to(G.dtype)
+
+
 class MuonKairosOptimizer:
     """Hybrid Subspace-Pure Muon (whitelisted 2D matrices) + AdamW (embeddings, convs, clocks, gates, norms)."""
 
@@ -98,6 +118,13 @@ class MuonKairosOptimizer:
         self.ns_steps = int(ns_steps)
         self.weight_decay_muon = float(weight_decay_muon)
         self._buf: Dict[int, torch.Tensor] = {}
+        # Group same-shape Muon matrices into batched `bmm` buckets (~6-8 launches/step instead of 144+)
+        buckets: Dict[Tuple[Tuple[int, ...], torch.dtype, torch.device], List[torch.Tensor]] = {}
+        for p in muon_params:
+            key = (tuple(p.shape), p.dtype, p.device)
+            buckets.setdefault(key, []).append(p)
+        self._muon_buckets: List[List[torch.Tensor]] = list(buckets.values())
+        self._bucket_bufs: Dict[int, torch.Tensor] = {}
 
         adam_groups = []
         if adam_emb_params:
@@ -126,23 +153,38 @@ class MuonKairosOptimizer:
         lr = self.lr_muon
         mom = self.momentum
         wd = self.weight_decay_muon
-        for p in self.muon_params:
-            g = p.grad
-            if g is None:
-                continue
-            pid = id(p)
-            buf = self._buf.get(pid)
-            if buf is None:
-                buf = torch.zeros_like(g)
-                self._buf[pid] = buf
-            buf.mul_(mom).add_(g)
-            g_eff = g.add(buf, alpha=mom) if self.nesterov else buf
-            orth = newton_schulz_5(g_eff, steps=self.ns_steps)
-            # Standard Muon RMS match across aspect ratios (Moonshot Kimi K2 / Jordan scaling)
-            rms_scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
-            if wd > 0.0:
-                p.mul_(1.0 - lr * wd)
-            p.add_(orth, alpha=-lr * rms_scale)
+        for bi, plist in enumerate(self._muon_buckets):
+            if all(p.grad is not None for p in plist):
+                g_stack = torch.stack([p.grad for p in plist], dim=0)
+                buf = self._bucket_bufs.get(bi)
+                if buf is None or buf.shape != g_stack.shape or buf.device != g_stack.device:
+                    buf = torch.zeros_like(g_stack)
+                    self._bucket_bufs[bi] = buf
+                buf.mul_(mom).add_(g_stack)
+                g_eff = g_stack.add(buf, alpha=mom) if self.nesterov else buf
+                orth = newton_schulz_5_batched(g_eff, steps=self.ns_steps)
+                rms_scale = 0.2 * math.sqrt(max(plist[0].shape[0], plist[0].shape[1]))
+                if wd > 0.0:
+                    torch._foreach_mul_(plist, 1.0 - lr * wd)
+                torch._foreach_add_(plist, list(orth.unbind(0)), alpha=-lr * rms_scale)
+            else:
+                # Sparse-grad fallback (e.g., partial layer updates in unit tests)
+                for p in plist:
+                    g = p.grad
+                    if g is None:
+                        continue
+                    pid = id(p)
+                    buf = self._buf.get(pid)
+                    if buf is None:
+                        buf = torch.zeros_like(g)
+                        self._buf[pid] = buf
+                    buf.mul_(mom).add_(g)
+                    g_eff = g.add(buf, alpha=mom) if self.nesterov else buf
+                    orth = newton_schulz_5(g_eff, steps=self.ns_steps)
+                    rms_scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(orth, alpha=-lr * rms_scale)
 
 
 @torch.no_grad()
@@ -150,61 +192,71 @@ def apply_norm_aware_logit_clip_(
     model: nn.Module,
     max_seq_len: int = 4096,
     tau_clip: float = 80.0,
+    return_stats: bool = True,
 ) -> Dict[str, float]:
-    """Post-step Norm-Aware Logit Clipping for `HeadRMSNorm` layers (where standard QK-Clip is invariant!).
+    """Zero-sync on-GPU post-step Norm-Aware Logit Clipping for `HeadRMSNorm` layers.
 
     Bounds exact post-norm content dot-product ceiling:
         L_max_h = (||w_q||_2 * ||w_k||_2 / sqrt(d_c)) * max_{t <= max_seq_len} ssmax_h(t) <= tau_clip
-    and clamps `ssmax_log_tau in [-2.0, 2.0]`.
+    and clamps `ssmax_log_tau in [-2.0, 2.0]` with at most ONE GPU->CPU sync if `return_stats=True`.
     """
-    max_seen = 0.0
-    n_clipped = 0
-    for blk in getattr(model, "blocks", []):
+    blocks = getattr(model, "blocks", [])
+    if len(blocks) == 0:
+        return {"max_logit_bound": 0.0, "n_clipped": 0}
+    dev = next(model.parameters()).device
+    log_pos = math.log1p(max_seq_len / 16.0)
+    one_t = torch.ones((), device=dev, dtype=torch.float32)
+    tau_t = torch.tensor(float(tau_clip), device=dev, dtype=torch.float32)
+    lmax_tensors: List[torch.Tensor] = []
+
+    for blk in blocks:
         mx = blk.mixer
-        if hasattr(mx, "ssmax_log_tau") and mx.ssmax_log_tau is not None:
-            mx.ssmax_log_tau.data.clamp_(-2.0, 2.0)
+        ssm_l = getattr(mx, "ssmax_logit", None)
+        ssm_t = getattr(mx, "ssmax_log_tau", None)
+        if ssm_t is not None:
+            ssm_t.data.clamp_(-2.0, 2.0)
         d_c = float(getattr(mx, "d_c", getattr(mx, "d_head", 64)))
         inv_sqrt_dc = 1.0 / math.sqrt(max(1.0, d_c))
 
-        # Check each (q_norm, k_norm, ssmax_max) role pair cleanly
-        pairs: List[Tuple[nn.Parameter, nn.Parameter, float]] = []
-        ssm_l = getattr(mx, "ssmax_logit", None)
-        ssm_t = getattr(mx, "ssmax_log_tau", None)
+        pairs: List[Tuple[nn.Parameter, nn.Parameter, torch.Tensor]] = []
         n_nope = int(getattr(mx, "n_nope_q", 0))
         if n_nope > 0 and hasattr(mx, "q_norm_nope") and hasattr(mx, "k_norm_vault"):
-            s_max = 1.0
+            s_max = one_t
             if ssm_l is not None and ssm_t is not None:
-                s = F.softplus(ssm_l[:n_nope].float()).max().item()
-                tau = math.exp(float(ssm_t[:n_nope].float().clamp(-2.0, 2.0).max().item()))
-                s_max = tau * (1.0 + s * math.log1p(max_seq_len / 16.0))
+                s = F.softplus(ssm_l[:n_nope].float()).max()
+                tau = torch.exp(ssm_t[:n_nope].float().clamp(-2.0, 2.0).max())
+                s_max = tau * (1.0 + s * log_pos)
             pairs.append((mx.q_norm_nope.weight, mx.k_norm_vault.weight, s_max))
         if int(getattr(mx, "n_chron_q", 0)) > 0 and hasattr(mx, "q_norm_chron") and hasattr(mx, "k_norm_vault"):
-            tau_c = 1.0
+            tau_c = one_t
             if ssm_t is not None:
-                tau_c = math.exp(float(ssm_t[n_nope:].float().clamp(-2.0, 2.0).max().item()))
+                tau_c = torch.exp(ssm_t[n_nope:].float().clamp(-2.0, 2.0).max())
             if ssm_l is not None and ssm_l.numel() > n_nope:
-                sc = F.softplus(ssm_l[n_nope:].float()).max().item()
-                tau_c = tau_c * (1.0 + sc * math.log1p(max_seq_len / 16.0))
+                sc = F.softplus(ssm_l[n_nope:].float()).max()
+                tau_c = tau_c * (1.0 + sc * log_pos)
             pairs.append((mx.q_norm_chron.weight, mx.k_norm_vault.weight, tau_c))
         if hasattr(mx, "q_norm_nv") and hasattr(mx, "k_norm_nv"):
-            pairs.append((mx.q_norm_nv.weight, mx.k_norm_nv.weight, 1.0))
+            pairs.append((mx.q_norm_nv.weight, mx.k_norm_nv.weight, one_t))
         if hasattr(mx, "q_norm") and hasattr(mx, "k_norm"):
-            s_max = 1.0
+            s_max = one_t
             if ssm_l is not None and ssm_t is not None:
-                s = F.softplus(ssm_l.float()).max().item()
-                tau = math.exp(float(ssm_t.float().clamp(-2.0, 2.0).max().item()))
-                s_max = tau * (1.0 + s * math.log1p(max_seq_len / 16.0))
+                s = F.softplus(ssm_l.float()).max()
+                tau = torch.exp(ssm_t.float().clamp(-2.0, 2.0).max())
+                s_max = tau * (1.0 + s * log_pos)
             pairs.append((mx.q_norm.weight, mx.k_norm.weight, s_max))
 
         for wq, wk, s_mult in pairs:
-            l_max = float(wq.float().norm().item() * wk.float().norm().item()) * inv_sqrt_dc * s_mult
-            max_seen = max(max_seen, l_max)
-            if l_max > tau_clip:
-                scale = math.sqrt(tau_clip / max(1e-8, l_max))
-                wq.data.mul_(scale)
-                wk.data.mul_(scale)
-                n_clipped += 1
-    return {"max_logit_bound": round(max_seen, 2), "n_clipped": n_clipped}
+            l_max = (wq.float().norm() * wk.float().norm()) * inv_sqrt_dc * s_mult
+            lmax_tensors.append(l_max)
+            scale = torch.where(l_max > tau_t, torch.sqrt(tau_t / l_max.clamp(min=1e-8)), one_t)
+            wq.data.mul_(scale.to(wq.dtype))
+            wk.data.mul_(scale.to(wk.dtype))
+
+    if not return_stats or not lmax_tensors:
+        return {"max_logit_bound": 0.0, "n_clipped": 0}
+    stacked = torch.stack(lmax_tensors)
+    stats_cpu = torch.stack([stacked.max(), (stacked > tau_t).sum().float()]).cpu()
+    return {"max_logit_bound": round(float(stats_cpu[0].item()), 2), "n_clipped": int(stats_cpu[1].item())}
 
 
 def wsd_lr_and_vf_prob(

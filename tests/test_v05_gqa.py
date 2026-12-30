@@ -11,6 +11,8 @@ from kairos_lm.muon_kairos import (
     MuonKairosOptimizer,
     apply_norm_aware_logit_clip_,
     is_muon_whitelisted,
+    newton_schulz_5,
+    newton_schulz_5_batched,
     wsd_lr_and_vf_prob,
 )
 from kairos_lm.v05_gqa import (
@@ -284,3 +286,30 @@ def test_hybrid_fp8_bf16_vault_precision_at_64k() -> None:
     v_rec = dequantize_fp8_v(v_fp8, v_sc)
     cos_v = float(torch.nn.functional.cosine_similarity(v_rec.float().flatten(), v_bf16.float().flatten(), dim=0).item())
     assert cos_v > 0.998
+
+
+def test_batched_muon_parity_tensor_vf_override_and_fp8_decode_cache() -> None:
+    """Verify batched Newton-Schulz exact parity, 0-D tensor `vf_prob_override`, & `vault_fp8` decode cache."""
+    torch.manual_seed(33)
+    for shape in [(4, 32, 64), (4, 64, 32), (3, 48, 48)]:
+        g = torch.randn(shape)
+        bat = newton_schulz_5_batched(g, steps=5)
+        ref = torch.stack([newton_schulz_5(g[i], steps=5) for i in range(shape[0])], dim=0)
+        assert float((bat - ref).abs().max().item()) < 1e-5
+
+    cfg = _tiny_v05("kairos_v05", chron_decay="linear", arb_mode="delta_consult", ring_window=16)
+    m = KairosV05LM(cfg).train()
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+    y = torch.randint(0, cfg.vocab_size, (2, 16))
+    for pval in (0.30, 0.0):
+        _, loss, _ = m(x, targets=y, vf_prob_override=torch.tensor(pval, dtype=torch.float32))
+        assert loss is not None and torch.isfinite(loss)
+
+    m = m.to(torch.bfloat16).eval()
+    cache = m.init_decode_cache(2, max_vault_len=24, device="cpu", dtype=torch.bfloat16, vault_fp8=True)
+    with torch.no_grad():
+        for t in range(4):
+            lg = m.forward_decode_step(x[:, t : t + 1], cache)
+            assert torch.isfinite(lg).all()
+        lg_s = m.forward_decode_step(x[:, 4:5], cache, pos_tensor=torch.tensor([4]), fixed_vault_len=5)
+        assert lg_s.shape == (2, 1, cfg.vocab_size) and torch.isfinite(lg_s).all()
