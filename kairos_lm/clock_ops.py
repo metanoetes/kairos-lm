@@ -21,6 +21,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .quat_ops import gated_deltanet_recurrence
+from .triton_shift_b2 import triton_vault_shift_b2
 
 try:
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _fla_chunk_gdn
@@ -91,23 +92,14 @@ class VaultShiftConv4(nn.Module):
             self.register_parameter("alpha_bind", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_complex_bind and self.alpha_bind is not None:
+            return triton_vault_shift_b2(x, self.weight, self.bias, self.alpha_bind)
         w = self.weight.to(x.dtype)
         b = self.bias.to(x.dtype)
         xp = F.pad(x, (0, 0, 3, 0))
         h_prev = xp[:, 2:-1] * w[1] + xp[:, 1:-2] * w[2] + xp[:, :-3] * w[3]
         h = xp[:, 3:] * w[0] + h_prev + b
-        out = x + F.silu(h)
-        if self.use_complex_bind and self.alpha_bind is not None:
-            xf = x.float()
-            hf = h_prev.float()
-            a, bb = xf[..., 0::2], xf[..., 1::2]
-            c, dd = hf[..., 0::2], hf[..., 1::2]
-            re = a * c - bb * dd
-            im = a * dd + bb * c
-            inv_r = torch.rsqrt(re * re + im * im + 1e-6)
-            conj = torch.stack([re * inv_r, im * inv_r], dim=-1).flatten(-2)
-            out = out + (self.alpha_bind.float() * conj).to(x.dtype)
-        return out
+        return x + F.silu(h)
 
 
 class TorqueEMAChronicleClock(nn.Module):
@@ -125,6 +117,7 @@ class TorqueEMAChronicleClock(nn.Module):
         gamma_min: float = 0.80,
         gamma_max: float = 0.98,
         log_space_lam: bool = False,
+        lam_init: Optional[float] = None,
     ) -> None:
         super().__init__()
         self.d_gate = d_gate
@@ -137,7 +130,16 @@ class TorqueEMAChronicleClock(nn.Module):
         self.gamma_logit = nn.Parameter(_inv_sigmoid(torch.tensor([init_g_frac], dtype=torch.float32)))
         self.tau_raw = nn.Parameter(torch.zeros(1, dtype=torch.float32))
         self.kappa_raw = nn.Parameter(_inv_softplus(torch.tensor([1.5], dtype=torch.float32)))
-        self.lam_eta = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+        if lam_init is not None:
+            if self.log_space_lam:
+                frac = math.log(max(lam_init, self.lam_min) / max(1e-12, self.lam_min)) / max(
+                    1e-12, math.log(self.lam_max / max(1e-12, self.lam_min))
+                )
+            else:
+                frac = (lam_init - self.lam_min) / max(1e-12, self.lam_max - self.lam_min)
+            self.lam_eta = nn.Parameter(_inv_sigmoid(torch.tensor([frac], dtype=torch.float32)))
+        else:
+            self.lam_eta = nn.Parameter(torch.zeros(1, dtype=torch.float32))
 
     def get_lambda(self) -> torch.Tensor:
         if self.log_space_lam:

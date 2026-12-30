@@ -532,6 +532,30 @@ def test_detached_discourse_only_vault_forcing() -> None:
         c2.lam_eta.fill_(-100.0)
         assert abs(float(c2.get_lambda().item()) - 0.0001) < 1e-6
 
+    # 4. kairos_v042: Detached Chronicle + Discourse VF, depth-stratified B1 bounds, & static tau on Chronicle!
+    m42 = KairosLM(default_config("kairos_v042")).train()
+    l2_42 = m42.blocks[2].mixer  # even -> med [0.0005, 0.0030]
+    l3_42 = m42.blocks[3].mixer  # odd -> slow [0.0001, 0.0008]
+    assert abs(float(l2_42.chron_clock.get_lambda().item()) - 0.0012) < 1e-5
+    assert abs(float(l3_42.chron_clock.get_lambda().item()) - 0.0003) < 1e-5
+    # Verify static tau on Chronicle (s_chron == 0 -> constant across positions T!)
+    ssm42 = l2_42._build_ssmax(64, x.device)
+    assert float((ssm42[0, 2, 0, 0] - ssm42[0, 2, 63, 0]).abs().item()) == 0.0
+    assert float(ssm42[0, 0, 63, 0].item()) > float(ssm42[0, 0, 0, 0].item())
+    # Verify Pure-NoPE (0,1) & Rulers (10,11) untouched, Chronicle (2) forced >= 4/T, ZERO grad leak to chron_clock!
+    with torch.no_grad():
+        q2_f, _, _, _, _ = l2_42._prep_qkv(x, vf_mask_bool=m_false)
+        q2_t, _, _, _, _ = l2_42._prep_qkv(x, vf_mask_bool=m_true)
+    assert float((q2_f[:, :2] - q2_t[:, :2]).abs().max().item()) == 0.0
+    assert float((q2_f[:, 10:] - q2_t[:, 10:]).abs().max().item()) == 0.0
+    assert float(q2_t[:, 2, 8, 60].abs().mean().item()) > 10.0 * float(q2_f[:, 2, 8, 60].abs().mean().item())
+    l2_42.zero_grad(set_to_none=True)
+    q2_g, k2_g, _, _, _ = l2_42._prep_qkv(x, vf_mask_bool=m_true)
+    (q2_g[:, 2:10, :, 60:] * k2_g[:, 2:10, :, 60:]).sum().backward()
+    assert l2_42.chron_clock.lam_eta.grad is None or float(l2_42.chron_clock.lam_eta.grad.abs().max().item()) == 0.0
+    g2_eta = l2_42.clock.spiral_eta.grad
+    assert g2_eta is None or float(g2_eta[:7].abs().max().item()) == 0.0
+
 
 def test_b1_b2_b3a_exact_identities() -> None:
     """Verify B1 Torque-EMA Chronicle pause/tick + bounds, B2 shift-add exactness vs Conv1d, & B3a 62+2 salience."""

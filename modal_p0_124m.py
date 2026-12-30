@@ -489,7 +489,7 @@ def train_and_audit_p0_arm(
     d1a_raw = evaluate_d1a_calibrated(model, docs16k, cf_suite, device="cuda")
     fs_kv_raw = evaluate_bpe_fewshot_unadapted_kv(model, val_mm, cues, (1024, 4096, 8192, 16384), 16, 128, 3, "cuda")
 
-    skip_vm = arm in ("kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv_vres")
+    skip_vm = arm in ("kairos_v031", "kairos_v031_b1", "kairos_v04_full", "kairos_v031_noconv_vres", "kairos_v041", "kairos_v042")
     if skip_vm:
         doc16k_vm = doc16k_raw
         d2_vm = d2_raw
@@ -683,6 +683,119 @@ def run_triton_verify_h100() -> Dict[str, Any]:
     return {"gpu": torch.cuda.get_device_name(0), "parity": parity, "bench_124m": bench, "elapsed_s": el, "est_usd": round(el * H100_RATE_PER_SEC, 4)}
 
 
+@app.function(
+    image=gpu_image,
+    gpu="H100",
+    volumes={"/cache": data_vol, "/vol": out_vol},
+    timeout=900,
+)
+def run_v042_preflight_h100() -> Dict[str, Any]:
+    """Step 0 (~$0.15, ~90s): Zero-retrain Chronicle-vs-NoPE D1a knockout on v0.3 & v041 + fp32 Triton parity + v042 speed."""
+    import tiktoken
+    from kairos_lm.eval_suite import build_clean_counterfactual_suite, evaluate_d1a_calibrated
+    from kairos_lm.model import KairosLM, default_config, is_no_decay_or_fp32_param
+
+    t0 = time.time()
+    data_vol.reload()
+    out_vol.reload()
+
+    # 1. Zero-retrain causal knockout on saved v0.3 & v041 checkpoints (proves Chronicle Free-Riding directly!)
+    cache_dir = Path("/cache/fineweb_edu_gpt2")
+    docs16k = np.load(cache_dir / "val_single_doc_16k_n64.npy")
+    enc = tiktoken.get_encoding("gpt2")
+    cf_suite = build_clean_counterfactual_suite(docs16k, enc, horizons=(1024, 4096, 16384), n_pairs=128)
+    ckpt_dir = Path("/vol/kairos_p0_124m/checkpoints")
+    knockouts: Dict[str, Any] = {}
+    for arm_name in ("kairos_v03_softmax", "kairos_v041"):
+        p = ckpt_dir / f"{arm_name}_py15_7630steps_s0.pt"
+        if not p.exists():
+            continue
+        obj = torch.load(p, map_location="cpu", weights_only=False)
+        m = KairosLM(default_config(arm_name))
+        m.load_state_dict(obj["state_dict"], strict=True)
+        m = m.to(device="cuda", dtype=torch.bfloat16).eval()
+        for n, param in m.named_parameters():
+            if is_no_decay_or_fp32_param(n, param):
+                param.data = param.data.float()
+        arm_ko: Dict[str, Any] = {}
+        for ko_label, muted in [("intact", None), ("mute_chron_h2", [2]), ("mute_nope_h01", [0, 1])]:
+            m.set_head_mute(muted, min_layer=2)
+            res_d1 = evaluate_d1a_calibrated(m, docs16k, cf_suite, device="cuda")
+            summary = {
+                f"T{h}": {
+                    "dCF": round(res_d1[f"T{h}"]["delta_cf_doc_clustered"]["mean"], 2),
+                    "rawB": round(res_d1[f"T{h}"]["raw_both_way_acc"], 3),
+                    "calN": round(res_d1[f"T{h}"]["cal_neutral"]["both_way_acc"], 3),
+                }
+                for h in (1024, 4096, 16384)
+            }
+            arm_ko[ko_label] = summary
+            print(
+                f"  [KNOCKOUT {arm_name:18s} | {ko_label:14s}] "
+                f"1k: dCF={summary['T1024']['dCF']:+.2f}({summary['T1024']['rawB']:.2f}) | "
+                f"4k: dCF={summary['T4096']['dCF']:+.2f}({summary['T4096']['rawB']:.2f}) | "
+                f"16k: dCF={summary['T16384']['dCF']:+.2f}({summary['T16384']['rawB']:.2f})",
+                flush=True,
+            )
+        m.set_head_mute(None)
+        knockouts[arm_name] = arm_ko
+        del m
+        torch.cuda.empty_cache()
+
+    # 2. Pure-fp32 GPU Triton vs CPU parity on kairos_v042 (exercises BOTH triton_vault_shift_b2 & kairos_fused_qk_pack!)
+    torch.set_float32_matmul_precision("highest")
+    torch.manual_seed(2026)
+    cfg4 = default_config("kairos_v042", n_layers=4, d_model=512, n_heads=8, base_d_ff=1024)
+    cfg4.vocab_size = 256
+    cfg4.vault_forcing_prob = 0.0
+    m_cpu = KairosLM(cfg4).float().train()
+    # Set non-zero alpha_bind so B2 backward gradient path is fully exercised in fp32 parity!
+    with torch.no_grad():
+        for blk in m_cpu.blocks:
+            if blk.is_softmax and hasattr(blk.mixer, "qk_v_shift"):
+                blk.mixer.qk_v_shift.alpha_bind.uniform_(-0.1, 0.1)
+    m_gpu = KairosLM(cfg4).float().train()
+    m_gpu.load_state_dict(m_cpu.state_dict())
+    m_gpu = m_gpu.cuda()
+    x = torch.randint(0, 256, (2, 96))
+    y = torch.randint(0, 256, (2, 96))
+    lc, lossc, _ = m_cpu(x, targets=y)
+    lossc.backward()
+    lg, lossg, _ = m_gpu(x.cuda(), targets=y.cuda())
+    lossg.backward()
+    fwd_rel = float((lg.detach().cpu() - lc.detach()).norm().item() / max(1e-8, lc.detach().norm().item()))
+    max_grad_rel, max_grad_abs, worst_param, worst_info = 0.0, 0.0, "", ""
+    for (nc, pc), (_, pg) in zip(m_cpu.named_parameters(), m_gpu.named_parameters()):
+        assert pc.grad is not None and pg.grad is not None, f"Missing grad on {nc}"
+        dn = float((pg.grad.detach().cpu() - pc.grad.detach()).norm().item())
+        rn = float(pc.grad.detach().norm().item())
+        er = dn / max(1e-4, rn)
+        if er > max_grad_rel:
+            max_grad_rel, max_grad_abs, worst_param, worst_info = er, dn, nc, f"abs={dn:.2e}, ref={rn:.2e}"
+    parity = {"fwd_rel": fwd_rel, "max_grad_rel": max_grad_rel, "max_grad_abs": max_grad_abs, "worst_param": worst_param}
+    print(f"  [FP32 PARITY kairos_v042] fwd_rel={fwd_rel:.2e} | max_grad_rel={max_grad_rel:.2e} ({worst_param}: {worst_info})", flush=True)
+    assert fwd_rel < 2e-4 and (max_grad_rel < 5e-4 or max_grad_abs < 5e-5), f"Parity failed: {parity}"
+    del m_cpu, m_gpu
+    torch.cuda.empty_cache()
+
+    # 3. Compiled H100 bf16 throughput on 124M kairos_v042 (T=1k, 4k, 16k)
+    torch.set_float32_matmul_precision("high")
+    cfg124 = default_config("kairos_v042")
+    m124 = KairosLM(cfg124).cuda()
+    cm124 = torch.compile(m124)
+    bench: Dict[str, Any] = {"params": m124.count_parameters(), "d_ff": list(cfg124.d_ff_per_layer)}
+    for T_b, bs_b in [(1024, 32), (4096, 8), (16384, 2)]:
+        torch.cuda.reset_peak_memory_stats()
+        tps = benchmark_throughput(cm124, seq_len=T_b, batch_size=bs_b, device="cuda")
+        vram = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 2)
+        bench[f"T{T_b}_tok_s"] = tps
+        bench[f"T{T_b}_vram_gb"] = vram
+        print(f"  124M kairos_v042 | T={T_b:5d} (B={bs_b:2d}) | {tps:10,.1f} tok/s | {vram:5.2f} GB", flush=True)
+
+    el = round(time.time() - t0, 1)
+    return {"gpu": torch.cuda.get_device_name(0), "knockouts": knockouts, "parity": parity, "bench_v042": bench, "elapsed_s": el, "est_usd": round(el * H100_RATE_PER_SEC, 4)}
+
+
 @app.local_entrypoint()
 def main(
     mode: str = "smoke",
@@ -723,6 +836,13 @@ def main(
         vpath = Path(_REPO_DIR) / "results/p0_v04_triton_verify_h100.json"
         vpath.write_text(json.dumps(res, indent=2))
         print(f"Saved H100 Triton parity + speed report -> {vpath} (est ${res['est_usd']:.3f})")
+        return
+
+    if mode == "verify_v042":
+        res = run_v042_preflight_h100.remote()
+        vpath = Path(_REPO_DIR) / "results/p0_v042_preflight_h100.json"
+        vpath.write_text(json.dumps(res, indent=2))
+        print(f"Saved H100 v0.4.2 knockout + Triton + speed report -> {vpath} (est ${res['est_usd']:.3f})")
         return
 
     raw_specs = [a.strip() for a in arms.split(",") if a.strip()] if arms.strip() else list(VALID_ARMS)
