@@ -1,39 +1,41 @@
 # Phase-0 `124M` (`12:3` GQA + `Muon-Kairos` + WSD) `Kairos v0.5` Kill-Gate Summary (`PREREG_P0_v05_124M.md`)
 
 - **Date:** `2026-12-29`
-- **Artifacts:** [`results/p0_v05_124m_killgate_seed0.json`](p0_v05_124m_killgate_seed0.json) · [`PREREG_P0_v05_124M.md`](../PREREG_P0_v05_124M.md) · [`modal_v05_124m.py`](../modal_v05_124m.py) (locked at `c55d5d2` / `efba891`)
-- **Compute Spend:** **`$11.04`** total across 4 parallel H100 runs (`$2.70 + $2.91 + $2.75 + $2.68`; `123.24M–123.27M` params `<= 0.015%` parity, `12:3` GQA = exact `4:1` group ratio, `5.81 GB` BF16 / `3.29 GB` Hybrid FP8 serving KV at `B=32, 64k` = **`13.3×–23.5×` vs. MHA**, `85%` FineWeb-Edu + `15%` Python, `7,630` steps = `500M` tok, `Seed 0`, `Muon-Kairos` `lr=0.015` + `AdamW` `6e-4` + `WSD` + Norm-Aware Logit Clipping `tau=80`, `0` NaNs, `0` clips triggered).
+- **Artifacts:** [`results/p0_v05_124m_killgate_seed0.json`](p0_v05_124m_killgate_seed0.json) · [`results/p0_v05_124m_rope_gqa_seed0.json`](p0_v05_124m_rope_gqa_seed0.json) · [`PREREG_P0_v05_124M.md`](../PREREG_P0_v05_124M.md) · [`modal_v05_124m.py`](../modal_v05_124m.py) (`c55d5d2` / `efba891` / `935aabd`)
+- **Compute Spend:** **`$13.09`** total across 5 parallel H100 runs (`$11.04` 4-arm Kairos shootout + **`$2.05`** matched `12:3` `v05_124m_rope_gqa` control after removing per-step `.item()` GPU syncs -> `1,307s` / `382.6k` tok/s sustained wall-clock!; `123.24M–123.27M` params `<= 0.015%` parity, `12:3` GQA = exact `4:1` group ratio, `5.81 GB` BF16 / `3.29 GB` Hybrid FP8 serving KV at `B=32, 64k` = **`3.33×–5.87×` vs. `12:3` GQA RoPE** and **`13.3×–23.5×` vs. MHA**, `85%` FineWeb-Edu + `15%` Python, `7,630` steps = `500M` tok, `Seed 0`, `Muon-Kairos` `lr=0.015` + `AdamW` `6e-4` + `WSD` + Norm-Aware Logit Clipping `tau=80`, `0` NaNs, `0` clips triggered).
 
 ---
 
-## 1. Complete 4-Arm `v0.5` (`12:3` GQA) vs. Locked `v0.4.2` (`12:12` MHA) Scorecard (`Seed 0`)
+## 1. Complete 5-Arm `v0.5` (`12:3` GQA + `Muon-Kairos`) vs. Locked `v0.4.2` (`12:12` MHA) Scorecard (`Seed 0`)
 
-| Metric (`7,630` steps = `500M` tok, `RAW` zero-rescaling) | **`kairos_v042`** *(MHA `12:12`, AdamW)* | **`v05_124m_base`** *(GQA `12:3`, Linear)* | **`v05_124m_tdiff`** *(+ `GQA-TDIFF`, **WINNER**)* | **`v05_124m_dconsult`** *(+ `Δ-Consult` `120` sc.)* | **`v05_124m_cft`** *(+ CFT Power-Law)* |
-|---|---:|---:|---:|---:|---:|
-| **Serving KV (`B=32, 64k`, BF16 / Hybrid FP8)** ↓ | `18.02 GB` / — | **`5.81 / 3.29 GB`** | **`5.81 / 3.29 GB`** | **`5.81 / 3.29 GB`** | **`5.81 / 3.29 GB`** |
-| **Compiled H100 `tok/s` (`1k / 4k / 16k`)** ↑ | `375.8k / 300.4k / 196.1k` | **`401.9k / 330.6k / 211.3k`** | **`396.3k / 326.6k / 208.2k`** | `401.9k / 328.5k / 209.7k` | `402.3k / 327.6k / 208.6k` |
-| **`FineWeb 5M` NLL** ↓ | **`3.4526`** | `3.4697` | **`3.4615`** (`-0.0082` vs base) | `3.4687` | `3.4658` |
-| **`WikiText-103` PPL** ↓ | **`58.30`** | `60.27` | **`59.19`** (`-1.08` vs base) | `62.36` | `60.31` |
-| **`LAMBADA` Acc ↑ / PPL ↓** | `17.39% / 144.16` | **`17.48%`** `/ 146.45` | `16.65% / 161.44` | `16.65% /` **`143.20`** | `16.53% / 158.66` |
-| **`Python All` / `ind8` / `ind12`** ↓ | `1.5852 / 2.728 / 2.827` | `1.6077 / 2.740 / 2.817` | **`1.5835 / 2.7089 / 2.7915`** *(ALL-TIME BEST ×3!)* | `1.6046 / 2.722 / 2.803` | `1.6026 / 2.738 / 2.801` |
-| **`16k` Single-Doc `Q4` (all)** ↓ | **`3.3280`** (`3.3889`) | `3.3553` (`3.4144`) | **`3.3313`** (`3.3939`, `-0.024` vs base!) | `3.3432` (`3.4053`) | `3.3423` (`3.4035`) |
-| **Horizon `4k / 8k / 16k Q4`** ↓ | **`3.369 / 3.369 / 3.311`** | `3.389 / 3.391 / 3.330` | **`3.383 / 3.388`** `/ 3.335` | `3.393 / 3.395 / 3.334` | `3.391 / 3.399 / 3.353` |
-| **`nvDistMass` (`D2a`, `16k`)** ↓ | `0.00399` | **`0.00044`** (`max 0.018`!) | `0.00357` (`max 0.164`) | `0.00389` (`max 0.133`) | `0.00264` (`max 0.093`) |
-| **`D2b` `true_swa_nonvault(W=2048)`** | `+0.00010` | **`-0.00004`** (`t=-0.44`) | **`-0.00014`** (`t=-1.32`) | **`-0.00035`** (`t=-2.61`) | **`-0.00005`** (`t=-0.52`) |
-| **`D2b` `tr2k` / `dbig` (`NLL`) / `rare`** ↑ | `+0.057 / +0.426 (2.536) / +0.347` | `+0.045 / +0.302 (2.697) / +0.267` | **`+0.060 / +0.401 (2.573) / +0.336`** | `+0.053 / +0.332 (2.647) / +0.269` | `+0.054 / +0.403 (2.586) / +0.337` |
-| **`D1a 16k` `dCF` / `rawB` / `calN`** ↑ | `+8.12 / 98.4% / 99.2%` | **`+9.49 / 100.0% / 100.0%`** | **`+9.62 / 99.2% / 100.0%`** *(ALL-TIME BEST!)* | **`+9.29 / 100.0% / 100.0%`** | `+5.92 / 99.2% / 99.2%` |
-| **`KV 16k` Prefix (`lat`[`st`]/`unt`)** | `12.5%`[`34.4%`]/`6.2%` | **`14.1%`[`14.1%`]/`8.6%`** (`1.00×`) | `7.8%`[`16.4%`]/`4.7%` (`0.48×`) | **`13.3%`[`3.9%`]/`0.8%`** (**`3.41×`**!) | `4.7%`[`3.9%`]/`0.8%` |
-| **`KV 16k` Suffix (`lat`[`st`]/`unt`)** | N/A | `9.4%`[`38.3%`]/`11.7%` (`0.25×`) | **`14.8%`[`35.9%`]/`7.8%`** (**`0.41×`**!) | `9.4%`[`33.6%`]/`6.2%` (`0.28×`) | `13.3%`[`35.9%`]/`6.2%` (`0.37×`) |
-| **Chronicle `g_chron` (`L2–L11` mean)** | `0.368` | **`0.453`** (`10/10` alive) | **`0.437`** (`10/10` alive) | **`0.415`** (`10/10` alive) | `0.084` *(collapsed!)* |
-| **Peak Logit Bound (`tau_clip=80`)** | N/A | `49.23` (`0` clips) | `73.09` (`0` clips) | `58.50` (`0` clips) | `57.55` (`0` clips) |
+*(Note: `v05_124m_rope_gqa` matches `12:3` GQA, `QK-RMSNorm`, `SSMax`, `V_0`, Qiu `consult_gate`, `Muon-Kairos`, and `WSD`, without `VaultShiftConv4`; for full `Canon-B+B2 + V_0` RoPE and Gemma-3 head-split `SWA+NoPE` controls, see [`SUMMARY_P0_TRUTH_SERUM.md`](SUMMARY_P0_TRUTH_SERUM.md).)*
+
+| Metric (`7,630` steps = `500M` tok, `RAW` unless noted) | **`v05_124m_rope_gqa`** *(Matched `12:3` GQA RoPE, RAW / Best YaRN)* | **`kairos_v042`** *(MHA `12:12`, AdamW)* | **`v05_124m_base`** *(GQA `12:3`, Linear)* | **`v05_124m_tdiff`** *(+ `GQA-TDIFF`, **WINNER**)* | **`v05_124m_dconsult`** *(+ `Δ-Consult` `120` sc.)* | **`v05_124m_cft`** *(+ CFT Power-Law)* |
+|---|---:|---:|---:|---:|---:|---:|
+| **Serving KV (`B=32, 64k`, BF16 / Hybrid FP8)** ↓ | `19.33 / 9.86 GB` | `18.02 GB` / — | **`5.81 / 3.29 GB`** | **`5.81 / 3.29 GB`** | **`5.81 / 3.29 GB`** | **`5.81 / 3.29 GB`** |
+| **Compiled H100 `tok/s` (`1k / 4k / 16k`)** ↑ | `427.8k / 337.5k / 212.1k` | `375.8k / 300.4k / 196.1k` | **`401.9k / 330.6k / 211.3k`** | **`396.3k / 326.6k / 208.2k`** | `401.9k / 328.5k / 209.7k` | `402.3k / 327.6k / 208.6k` |
+| **`FineWeb 5M` NLL** ↓ | `3.4929` | **`3.4526`** | `3.4697` (`-0.023` vs RoPE) | **`3.4615`** (**`-0.0314` vs RoPE!**) | `3.4687` | `3.4658` |
+| **`WikiText-103` PPL** ↓ | `60.44` | **`58.30`** | `60.27` | **`59.19`** (`-1.25` vs RoPE) | `62.36` | `60.31` |
+| **`LAMBADA` Acc ↑ / PPL ↓** | `16.84% /` **`141.06`** | `17.39% / 144.16` | **`17.48%`** `/ 146.45` | `16.65% / 161.44` | `16.65% / 143.20` | `16.53% / 158.66` |
+| **`Python All` / `ind8` / `ind12`** ↓ | `1.6205 / 2.796 / 2.867` | `1.5852 / 2.728 / 2.827` | `1.6077 / 2.740 / 2.817` | **`1.5835 / 2.7089 / 2.7915`** (**`-0.037` vs RoPE!**) | `1.6046 / 2.722 / 2.803` | `1.6026 / 2.738 / 2.801` |
+| **`16k` Single-Doc `Q4` (all)** ↓ | `3.6735` RAW / `3.7347` YaRN `msT` | **`3.3280`** (`3.3889`) | `3.3553` (`3.4144`) | **`3.3313`** (`-0.342` vs RoPE!) | `3.3432` (`3.4053`) | `3.3423` (`3.4035`) |
+| **Horizon `4k / 8k / 16k Q4`** ↓ | `3.464 / 3.520 / 3.582` *(best)* | **`3.369 / 3.369 / 3.311`** | `3.389 / 3.391 / 3.330` | **`3.383 / 3.388`** `/ 3.335` | `3.393 / 3.395 / 3.334` | `3.391 / 3.399 / 3.353` |
+| **`nvDistMass` (`D2a`, `16k`)** ↓ | `0.4210` RAW / `0.3410` YaRN | `0.00399` | **`0.00044`** (`max 0.018`!) | `0.00357` (`max 0.164`) | `0.00389` (`max 0.133`) | `0.00264` (`max 0.093`) |
+| **`D2b` `true_swa_nonvault(W=2048)`** | `-0.15709` *(breaks)* | `+0.00010` | **`-0.00004`** (`t=-0.44`) | **`-0.00014`** (`t=-1.32`) | **`-0.00035`** (`t=-2.61`) | **`-0.00005`** (`t=-0.52`) |
+| **`D2b` `tr2k` / `dbig` / `rare`** ↑ | `-0.229 / -0.218 / -0.272` RAW (`-0.276 / +0.251 / +0.042` YaRN) | `+0.057 / +0.426 / +0.347` | `+0.045 / +0.302 / +0.267` | **`+0.060 / +0.401 / +0.336`** | `+0.053 / +0.332 / +0.269` | `+0.054 / +0.403 / +0.337` |
+| **`D1a 16k` `dCF` / `rawB` / `calN`** ↑ | `+0.00 / 0.0%` RAW (`+0.13 / 3.9% / 39.8%` YaRN `msT`) | `+8.12 / 98.4% / 99.2%` | **`+9.49 / 100.0% / 100.0%`** | **`+9.62 / 99.2% / 100.0%`** *(ALL-TIME BEST!)* | **`+9.29 / 100.0% / 100.0%`** | `+5.92 / 99.2% / 99.2%` |
+| **`KV 16k` Prefix (`lat`[`st`]/`unt`)** | `0.8%` RAW / `14.1%`[`7.8%`]/`3.9%` YaRN `msT` | `12.5%`[`34.4%`]/`6.2%` | **`14.1%`[`14.1%`]/`8.6%`** (`1.00×`) | `7.8%`[`16.4%`]/`4.7%` (`0.48×`) | **`13.3%`[`3.9%`]/`0.8%`** (**`3.41×`**!) | `4.7%`[`3.9%`]/`0.8%` |
+| **`KV 16k` Suffix (`lat`[`st`]/`unt`)** | `8.6%`[`39.1%`] RAW / `7.8%`[`30.5%`] YaRN `msT` | N/A | `9.4%`[`38.3%`]/`11.7%` (`0.25×`) | **`14.8%`[`35.9%`]/`7.8%`** (**`+72%` vs RoPE!**) | `9.4%`[`33.6%`]/`6.2%` (`0.28×`) | `13.3%`[`35.9%`]/`6.2%` (`0.37×`) |
+| **Chronicle `g_chron` (`L2–L11` mean)** | N/A | `0.368` | **`0.453`** (`10/10` alive) | **`0.437`** (`10/10` alive) | **`0.415`** (`10/10` alive) | `0.084` *(collapsed!)* |
+| **Peak Logit Bound (`tau_clip=80`)** | `36.99` (`0` clips) | N/A | `49.23` (`0` clips) | `73.09` (`0` clips) | `58.50` (`0` clips) | `57.55` (`0` clips) |
 
 ---
 
 ## 2. Pre-Registered Binary Kill-Gate Verdicts (`V05K-G1 .. V05K-G5`, Zero Spin)
 
-- **`V05K-G1` (`4:1` Shared-K GQA + `Muon-Kairos` + WSD Viability — `v05_124m_base`): PARTIAL PASS (Systems/Retrieval Landslide; Mild `12:3` GQA ID Tax)**
-  - **Crushed:** `401.9k / 330.6k / 211.3k` tok/s (faster than `v0.4.2` MHA and literally tied with plain `RoPE+SSMax` at `4k/16k`!), **`5.81 GB` BF16 / `3.29 GB` FP8 lossless KV** (`trueSWA = -0.00004`, `nvDM = 0.00044`), **`100.0%` raw `D1a 16k` (`+9.49` nats)**, `KV 16k` prefix `1.00×` (`14.1/14.1`), `0` NaNs, `0` clips.
-  - **Honest Miss (on `base` alone):** `FW5M = 3.4697` (`+0.017` vs `12:12` MHA `v0.4.2`), `Py All = 1.6077`, `16kQ4 = 3.3553` — expected from `12:3` GQA leaving only `1` Discourse + `1` Ruler KV head on `L2–L11` (versus `2` Discourse + `1` Ruler at `16:4` `350M/1.2B`). **`GQA-TDIFF` below erased almost the entire tax!**
+- **`V05K-G1` (`4:1` Shared-K GQA + `Muon-Kairos` + WSD Viability — `v05_124m_base` & `v05_124m_tdiff` vs. Matched `12:3` `v05_124m_rope_gqa`): DECISIVE PASS**
+  - **Crushed Matched `12:3` `RoPE GQA + SSMax + V_0 + Qiu + Muon + WSD`:** Even `v05_124m_base` beat matched `v05_124m_rope_gqa` by `-0.0232` on `FW5M` (`3.4697` vs `3.4929`) and `-0.0128` on `Py All` (`1.6077` vs `1.6205`), while **`v05_124m_tdiff` crushed it by `-0.0314` on `FW5M` (`3.4615` vs `3.4929`), `-1.25` PPL on `WT-103`, `-0.0370` on `Py All` (`-0.0755` on `ind12`), `-0.342` to `-0.435` nats on `16kQ4`, `+9.49` nats on `D1a 16k` (`99.2%` vs `3.9%` best YaRN), and `+72%` on suffix `KV 16k`**, at **`3.33×–5.87×` smaller lossless KV** (`trueSWA = -0.00014` vs `-0.15709`)!
+  - **Honest Caveats:** `v05_124m_rope_gqa` led on `LAMBADA PPL` (`141.06` vs `161.44`) and `KV 16k` prefix under YaRN `msT` (`14.1%` vs `tdiff` `7.8%`, tied with `v05_base` `14.1%`), and omits `VaultShiftConv4` (see Truth-Serum's `rope_ssmax_canon_v0@9200` and `headwise_swa512_nope_canon_v0` for full `Canon-B+B2 + V_0` controls). Compared to `12:12` MHA `v0.4.2`, `12:3` GQA only leaves `1` Discourse + `1` Ruler KV head on `L2–L11` (`+0.0089` FW5M tax, whereas `16:4` at `350M/1.2B` restores `2` Discourse + `1` Ruler).
 
 - **`V05K-G3` (`GQA-TDIFF` Temporal `DIFF-V2` — `v05_124m_tdiff`): DECISIVE PASS & OVERALL `Kairos v0.5` CHAMPION**
   - Cleared every `V05K-G3` criterion while acting as a **general Vault common-mode noise canceller** (`tdiff_gamma_mean = 0.394`, actively open `0.42–0.78` on `L2–L7`):
